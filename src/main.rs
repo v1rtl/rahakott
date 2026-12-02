@@ -11,6 +11,7 @@ mod server;
 mod state;
 mod subscriptions;
 mod tx;
+mod typed_v1;
 
 use std::path::PathBuf;
 

@@ -12,7 +12,7 @@ use std::{
 
 use alloy::{
     dyn_abi::TypedData,
-    primitives::{Address, Bytes},
+    primitives::{Address, B256, Bytes},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +37,8 @@ pub enum Payload {
     Transaction(Box<PreparedTx>),
     Sign { address: Address, message: Bytes },
     TypedData { address: Address, data: Box<TypedData> },
+    /// Legacy (v1) typed data, signed as a bare hash.
+    TypedDataV1 { address: Address, hash: B256 },
     Access { address: Address, origin: String },
     AddChain { origin: String, chain_id: u64, chain: ChainConfig },
     Extension { id: String },
