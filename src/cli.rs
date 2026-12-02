@@ -1,0 +1,354 @@
+//! Command-line client for the control socket.
+
+use std::io::{IsTerminal, Read};
+
+use alloy::primitives::{U256, utils::parse_units};
+use anyhow::{Result, anyhow, bail};
+use clap::{Args, Subcommand};
+use serde_json::json;
+
+use crate::{
+    config::Paths,
+    control::Client,
+    daemon::ControlError,
+    queue::{Item, QueueEvent, now_secs},
+    tx::FeeOverrides,
+};
+
+#[derive(Subcommand)]
+pub enum QueueCommand {
+    /// List pending requests.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a request in full, with its decoded calldata or message.
+    Show {
+        id: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a request: sign it and answer the caller. Without an id, pick one interactively.
+    Approve(ApproveArgs),
+    /// Reject a request; the caller gets error 4001.
+    Reject {
+        id: Option<u64>,
+        /// Reject everything in the queue.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+    },
+    /// Print requests as they're added and removed.
+    Watch,
+}
+
+#[derive(Args)]
+pub struct ApproveArgs {
+    id: Option<u64>,
+    /// EIP-1559 maxFeePerGas, e.g. `30gwei` (a bare number is gwei).
+    #[arg(long, value_parser = parse_fee)]
+    max_fee: Option<U256>,
+    /// EIP-1559 maxPriorityFeePerGas.
+    #[arg(long, value_parser = parse_fee)]
+    priority_fee: Option<U256>,
+    /// Legacy gasPrice.
+    #[arg(long, value_parser = parse_fee)]
+    gas_price: Option<U256>,
+    #[arg(long)]
+    gas_limit: Option<u64>,
+    /// EIP-4844 maxFeePerBlobGas.
+    #[arg(long, value_parser = parse_fee)]
+    blob_fee: Option<U256>,
+    /// Don't ask for confirmation.
+    #[arg(short, long)]
+    yes: bool,
+}
+
+/// Parses `30gwei`, `0.5gwei`, `1ether`, `100wei`, or a bare number of gwei, into wei.
+pub fn parse_fee(s: &str) -> Result<U256, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (amount, unit) = s.split_at(split);
+    let unit = if unit.is_empty() { "gwei" } else { unit };
+    parse_units(amount.trim(), unit).map(|u| u.get_absolute()).map_err(|e| format!("invalid amount `{s}`: {e}"))
+}
+
+async fn client(paths: &Paths) -> Result<Client> {
+    Client::connect(&paths.socket).await
+}
+
+fn control(err: ControlError) -> anyhow::Error {
+    anyhow!(err.message)
+}
+
+/// Reads a password from the terminal, or one line of stdin when it isn't a terminal.
+fn password(prompt: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        Ok(dialoguer::Password::new().with_prompt(prompt).interact()?)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_to_string(&mut line)?;
+        Ok(line.lines().next().unwrap_or_default().to_owned())
+    }
+}
+
+pub async fn status(paths: &Paths) -> Result<()> {
+    let status = client(paths).await?.call("status", json!({})).await.map_err(control)?;
+    println!("{}", serde_json::to_string_pretty(&status)?);
+    Ok(())
+}
+
+pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
+    let accounts = client(paths).await?.call("accounts", json!({})).await.map_err(control)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&accounts)?);
+        return Ok(());
+    }
+    let accounts = accounts.as_array().cloned().unwrap_or_default();
+    if accounts.is_empty() {
+        println!("no keystores found");
+        return Ok(());
+    }
+    let mut hidden: std::collections::BTreeMap<String, usize> = Default::default();
+    for a in &accounts {
+        let unit = a["unit"].as_str().unwrap_or_default().to_owned();
+        let index = a["index"].as_u64();
+        if !all && index.is_some_and(|i| i >= 3) && !a["selected"].as_bool().unwrap_or(false) {
+            *hidden.entry(unit).or_default() += 1;
+            continue;
+        }
+        let address = match a["address"].as_str().and_then(|s| s.parse::<alloy::primitives::Address>().ok()) {
+            Some(address) => address.to_checksum(None),
+            None => "(address unknown until first unlock)".into(),
+        };
+        let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
+        let lock = if a["unlocked"].as_bool().unwrap_or(false) { "unlocked" } else { "locked" };
+        let index = index.map(|i| format!(" #{i}")).unwrap_or_default();
+        println!("{marker} {address:<42}  {lock:<8}  {unit}{index}  ({})", a["source"].as_str().unwrap_or_default());
+    }
+    for (unit, n) in hidden {
+        println!("  … {n} more addresses in {unit} (use --all)");
+    }
+    Ok(())
+}
+
+pub async fn unlock(paths: &Paths, target: &str) -> Result<()> {
+    let password = password(&format!("Password for {target}"))?;
+    let addresses = client(paths)
+        .await?
+        .call("unlock", json!({ "target": target, "password": password }))
+        .await
+        .map_err(control)?;
+    for address in addresses.as_array().into_iter().flatten() {
+        println!("unlocked {}", address.as_str().unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub async fn lock(paths: &Paths, target: Option<&str>) -> Result<()> {
+    let locked = client(paths).await?.call("lock", json!({ "target": target })).await.map_err(control)?;
+    let locked = locked.as_array().cloned().unwrap_or_default();
+    if locked.is_empty() {
+        println!("nothing was unlocked");
+    }
+    for address in locked {
+        println!("locked {}", address.as_str().unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub async fn select(paths: &Paths, target: &str) -> Result<()> {
+    let address = client(paths).await?.call("select", json!({ "target": target })).await.map_err(control)?;
+    println!("selected {}", address.as_str().unwrap_or_default());
+    Ok(())
+}
+
+pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
+    let mut c = client(paths).await?;
+    match cmd {
+        QueueCommand::List { json: as_json } => {
+            let items = c.call("queue_list", json!({})).await.map_err(control)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
+            let items: Vec<Item> = serde_json::from_value(items)?;
+            if items.is_empty() {
+                println!("queue is empty");
+            }
+            for item in &items {
+                print_header(item);
+            }
+        }
+        QueueCommand::Show { id, json: as_json } => {
+            let item = c.call("queue_show", json!({ "id": id })).await.map_err(control)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&item)?);
+                return Ok(());
+            }
+            print_item(&serde_json::from_value(item)?);
+        }
+        QueueCommand::Approve(args) => approve(&mut c, args).await?,
+        QueueCommand::Reject { id, all } => {
+            if id.is_none() && !all {
+                bail!("pass a request id or --all");
+            }
+            let rejected = c.call("queue_reject", json!({ "id": id, "all": all })).await.map_err(control)?;
+            for id in rejected.as_array().into_iter().flatten() {
+                println!("rejected #{id}");
+            }
+        }
+        QueueCommand::Watch => {
+            let items = c.call("queue_subscribe", json!({})).await.map_err(control)?;
+            let items: Vec<Item> = serde_json::from_value(items)?;
+            for item in &items {
+                print_header(item);
+            }
+            loop {
+                let line = c.next_line().await.map_err(control)?;
+                match serde_json::from_str::<QueueEvent>(&line) {
+                    Ok(QueueEvent::Added { item }) => print_header(&item),
+                    Ok(QueueEvent::Updated { item }) => {
+                        println!("#{} updated: {}", item.id, item.history.last().cloned().unwrap_or_default())
+                    }
+                    Ok(QueueEvent::Removed { id, reason }) => println!("#{id} {reason}"),
+                    Err(err) => tracing::warn!(%err, "unexpected event"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
+    let id = match args.id {
+        Some(id) => id,
+        None => {
+            let items: Vec<Item> = serde_json::from_value(c.call("queue_list", json!({})).await.map_err(control)?)?;
+            if items.is_empty() {
+                bail!("queue is empty");
+            }
+            if !std::io::stdin().is_terminal() {
+                bail!("pass a request id when stdin isn't a terminal");
+            }
+            let labels: Vec<String> = items.iter().map(|i| format!("#{} {} — {}", i.id, i.origin, i.summary)).collect();
+            let pick = dialoguer::Select::new().with_prompt("Approve which request?").items(&labels).default(0).interact()?;
+            items[pick].id
+        }
+    };
+    let overrides = FeeOverrides {
+        max_fee: args.max_fee,
+        priority_fee: args.priority_fee,
+        gas_price: args.gas_price,
+        gas_limit: args.gas_limit,
+        blob_fee: args.blob_fee,
+    };
+
+    let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
+    let preview = c
+        .call("queue_approve", json!({ "id": id, "overrides": overrides, "dryRun": true }))
+        .await
+        .map_err(control)?;
+
+    if preview.get("details").is_some() {
+        // Transactions: show the final transaction, with edits applied.
+        let mut shown = item.clone();
+        shown.details = serde_json::from_value(preview["details"].clone())?;
+        print_item(&shown);
+        let changes: Vec<(String, String, String)> = serde_json::from_value(preview["changes"].clone())?;
+        if !changes.is_empty() {
+            println!("\nedits:");
+            for (field, before, after) in changes {
+                println!("  {field}: {before} → {after}");
+            }
+        }
+        for warning in preview["warnings"].as_array().into_iter().flatten() {
+            println!("⚠ {}", warning.as_str().unwrap_or_default());
+        }
+    } else {
+        print_item(&item);
+    }
+
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("pass -y to approve without a terminal");
+        }
+        let ok = dialoguer::Confirm::new().with_prompt(format!("Approve #{id}?")).default(false).interact()?;
+        if !ok {
+            println!("not approved; #{id} is still queued");
+            return Ok(());
+        }
+    }
+
+    let mut password_value = None;
+    if preview["needsPassword"].as_bool().unwrap_or(false) {
+        let account = item.account.map(|a| a.to_string()).unwrap_or_default();
+        password_value = Some(password(&format!("Password for {account}"))?);
+    }
+    let result = c
+        .call("queue_approve", json!({ "id": id, "overrides": overrides, "password": password_value }))
+        .await
+        .map_err(control)?;
+    match () {
+        _ if result.get("hash").is_some() => println!("sent {}", result["hash"].as_str().unwrap_or_default()),
+        _ if result.get("signature").is_some() => println!("signed {}", result["signature"].as_str().unwrap_or_default()),
+        _ if result.get("raw").is_some() => println!("signed {}", result["raw"].as_str().unwrap_or_default()),
+        _ => println!("approved #{id}"),
+    }
+    Ok(())
+}
+
+fn age(item: &Item) -> String {
+    let secs = now_secs().saturating_sub(item.created_at);
+    match secs {
+        0..60 => format!("{secs}s ago"),
+        60..3600 => format!("{}m ago", secs / 60),
+        _ => format!("{}h ago", secs / 3600),
+    }
+}
+
+fn print_header(item: &Item) {
+    let kind = serde_json::to_value(item.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let account = item.account.map(|a| a.to_string()).unwrap_or_else(|| "-".into());
+    println!(
+        "#{:<4} {kind:<12} {}  {}  {account}  chain {}  {}",
+        item.id,
+        item.origin,
+        item.method,
+        item.chain_id,
+        age(item)
+    );
+    println!("      {}", item.summary);
+}
+
+fn print_item(item: &Item) {
+    print_header(item);
+    println!();
+    let width = item.details.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    for (label, value) in &item.details {
+        let mut lines = value.lines();
+        println!("  {label:<width$}  {}", lines.next().unwrap_or_default());
+        for line in lines {
+            println!("  {:<width$}  {line}", "");
+        }
+    }
+    if !item.history.is_empty() {
+        println!("\nhistory:");
+        for entry in &item.history {
+            println!("  {entry}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fees() {
+        assert_eq!(parse_fee("30gwei").unwrap(), U256::from(30_000_000_000u64));
+        assert_eq!(parse_fee("0.5gwei").unwrap(), U256::from(500_000_000u64));
+        assert_eq!(parse_fee("2").unwrap(), U256::from(2_000_000_000u64));
+        assert_eq!(parse_fee("100wei").unwrap(), U256::from(100));
+        assert!(parse_fee("abc").is_err());
+    }
+}

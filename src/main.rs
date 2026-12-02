@@ -1,0 +1,92 @@
+mod cli;
+mod config;
+mod control;
+mod daemon;
+mod decode;
+mod keyring;
+mod keystore;
+mod queue;
+mod rpc;
+mod server;
+mod state;
+mod tx;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{Config, Paths};
+
+/// A headless Ethereum wallet daemon: a Frame-compatible JSON-RPC server on 127.0.0.1:1248 that
+/// queues every signing request for approval from the CLI.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Config and state directory.
+    #[arg(long, global = true, env = "RAHAKOTT_HOME")]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the daemon in the foreground.
+    Daemon,
+    /// Show daemon status.
+    Status,
+    /// List accounts from Foundry and Frame keystores.
+    Accounts {
+        /// Show every address of Frame seed signers.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unlock a keystore: an address, a Foundry keystore name, or a Frame signer id prefix.
+    Unlock { target: String },
+    /// Lock a keystore, or every unlocked key.
+    Lock { target: Option<String> },
+    /// Select the account dapps see.
+    Select { target: String },
+    /// Work the approval queue.
+    Queue {
+        #[command(subcommand)]
+        command: cli::QueueCommand,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths::new(cli.home)?;
+    let default_level = if matches!(cli.command, Command::Daemon) { "rahakott=info" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)))
+        .with_writer(std::io::stderr)
+        .init();
+
+    match cli.command {
+        Command::Daemon => {
+            let config = Config::load(&paths)?;
+            let d = daemon::Daemon::new(config, paths)?;
+            let accounts = d.account_views();
+            tracing::info!("{} accounts found", accounts.len());
+            tokio::select! {
+                res = server::serve(d.clone()) => res?,
+                res = control::serve(d.clone()) => res?,
+                _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+            }
+            let _ = std::fs::remove_file(&d.paths.socket);
+            Ok(())
+        }
+        Command::Status => cli::status(&paths).await,
+        Command::Accounts { all, json } => cli::accounts(&paths, all, json).await,
+        Command::Unlock { target } => cli::unlock(&paths, &target).await,
+        Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
+        Command::Select { target } => cli::select(&paths, &target).await,
+        Command::Queue { command } => cli::queue(&paths, command).await,
+    }
+}

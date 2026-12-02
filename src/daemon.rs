@@ -1,0 +1,476 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use alloy::{
+    primitives::{Address, Bytes},
+    providers::{DynProvider, Provider, ProviderBuilder},
+    signers::{Signer, local::PrivateKeySigner},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::{
+    config::{ChainConfig, Config, Paths},
+    decode::SignatureDb,
+    keyring::{AccountView, Keyring, Unit},
+    queue::{Payload, Queue},
+    rpc::RpcError,
+    state::{OriginState, State},
+    tx::{self, FeeOverrides, eth},
+};
+
+/// Wallet changes that dapps subscribe to.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone)]
+pub enum WalletEvent {
+    AccountsChanged,
+    ChainChanged { origin: String },
+    ChainsChanged,
+}
+
+/// Error returned over the control socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl ControlError {
+    pub const LOCKED: i64 = -32001;
+
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { code: -32000, message: message.into() }
+    }
+}
+
+impl From<anyhow::Error> for ControlError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::new(format!("{err:#}"))
+    }
+}
+
+impl From<RpcError> for ControlError {
+    fn from(err: RpcError) -> Self {
+        Self::new(err.message)
+    }
+}
+
+impl From<String> for ControlError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveParams {
+    pub id: u64,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub overrides: FeeOverrides,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub struct Daemon {
+    pub config: Config,
+    pub paths: Paths,
+    pub state: Mutex<State>,
+    pub keyring: Mutex<Keyring>,
+    pub queue: Arc<Queue>,
+    pub sigs: SignatureDb,
+    pub events: broadcast::Sender<WalletEvent>,
+    providers: Mutex<HashMap<u64, DynProvider>>,
+}
+
+impl Daemon {
+    pub fn new(config: Config, paths: Paths) -> anyhow::Result<Arc<Self>> {
+        let state = State::load(&paths.state)?;
+        let daemon = Self {
+            queue: Queue::new(Duration::from_secs(config.request_timeout_secs)),
+            sigs: SignatureDb::new(config.signature_cache(), config.offline),
+            state: Mutex::new(state),
+            keyring: Mutex::default(),
+            events: broadcast::channel(64).0,
+            providers: Mutex::default(),
+            config,
+            paths,
+        };
+        daemon.rescan();
+        Ok(Arc::new(daemon))
+    }
+
+    pub fn rescan(&self) {
+        let foundry_addresses = self.state.lock().unwrap().foundry_addresses.clone();
+        self.keyring.lock().unwrap().rescan(
+            &self.config.foundry_dirs(),
+            self.config.frame_dir().as_ref(),
+            &foundry_addresses,
+        );
+    }
+
+    pub fn save_state(&self) {
+        if let Err(err) = self.state.lock().unwrap().save(&self.paths.state) {
+            tracing::error!(%err, "failed to save state");
+        }
+    }
+
+    pub fn emit(&self, event: WalletEvent) {
+        let _ = self.events.send(event);
+    }
+
+    // ---- chains ----
+
+    pub fn chains(&self) -> Vec<(u64, ChainConfig)> {
+        let mut chains: Vec<(u64, ChainConfig)> =
+            self.config.chains().map(|(id, c)| (id, c.clone())).collect();
+        for (id, chain) in &self.state.lock().unwrap().custom_chains {
+            if !chains.iter().any(|(known, _)| known == id) {
+                chains.push((*id, chain.clone()));
+            }
+        }
+        chains.sort_by_key(|(id, _)| *id);
+        chains
+    }
+
+    pub fn chain(&self, id: u64) -> Option<ChainConfig> {
+        self.chains().into_iter().find(|(known, _)| *known == id).map(|(_, c)| c)
+    }
+
+    pub fn provider(&self, chain_id: u64) -> Result<DynProvider, RpcError> {
+        if let Some(provider) = self.providers.lock().unwrap().get(&chain_id) {
+            return Ok(provider.clone());
+        }
+        let chain = self.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+        let url = chain
+            .rpc
+            .parse()
+            .map_err(|_| RpcError::internal(format!("invalid RPC URL for chain {chain_id}")))?;
+        let provider = ProviderBuilder::new().disable_recommended_fillers().connect_http(url).erased();
+        self.providers.lock().unwrap().insert(chain_id, provider.clone());
+        Ok(provider)
+    }
+
+    // ---- origins ----
+
+    /// Records the origin (unless this is the extension's connection probe) and returns its chain.
+    pub fn touch_origin(&self, origin: &str, connecting: bool) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if let Some(existing) = state.origins.get(origin) {
+            return existing.chain_id;
+        }
+        let chain_id = self.config.default_chain;
+        if !connecting {
+            state.origins.insert(origin.to_owned(), OriginState { chain_id });
+            drop(state);
+            self.save_state();
+        }
+        chain_id
+    }
+
+    pub fn set_origin_chain(&self, origin: &str, chain_id: u64) {
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            let entry = state.origins.entry(origin.to_owned()).or_insert(OriginState { chain_id });
+            let changed = entry.chain_id != chain_id;
+            entry.chain_id = chain_id;
+            changed
+        };
+        self.save_state();
+        if changed {
+            self.emit(WalletEvent::ChainChanged { origin: origin.to_owned() });
+        }
+    }
+
+    pub fn origin_chain(&self, origin: &str) -> u64 {
+        let state = self.state.lock().unwrap();
+        state.origins.get(origin).map(|o| o.chain_id).unwrap_or(self.config.default_chain)
+    }
+
+    // ---- accounts ----
+
+    pub fn selected(&self) -> Option<Address> {
+        self.state.lock().unwrap().selected
+    }
+
+    /// What `eth_accounts` returns for an origin.
+    pub fn accounts_for(&self, origin: &str) -> Vec<Address> {
+        let state = self.state.lock().unwrap();
+        match state.selected {
+            Some(account) if state.is_permitted(account, origin) => vec![account],
+            _ => vec![],
+        }
+    }
+
+    pub fn account_views(&self) -> Vec<AccountView> {
+        self.rescan();
+        let selected = self.selected();
+        self.keyring.lock().unwrap().views(selected)
+    }
+
+    pub async fn unlock(&self, target: &str, password: String) -> Result<Vec<Address>, ControlError> {
+        self.rescan();
+        let unit = self.keyring.lock().unwrap().resolve(target)?;
+        let signers = decrypt(unit.clone(), password).await?;
+        let addresses: Vec<Address> = signers.iter().map(|s| s.address()).collect();
+        if let Unit::Foundry(k) = &unit {
+            let mut state = self.state.lock().unwrap();
+            state.foundry_addresses.insert(k.path.clone(), addresses[0]);
+            drop(state);
+            self.save_state();
+            self.rescan();
+        }
+        self.keyring.lock().unwrap().insert(signers);
+        tracing::info!(unit = unit.label(), ?addresses, "unlocked");
+        Ok(addresses)
+    }
+
+    pub fn lock(&self, target: Option<&str>) -> Result<Vec<Address>, ControlError> {
+        let mut keyring = self.keyring.lock().unwrap();
+        let unit = target.map(|t| keyring.resolve(t)).transpose()?;
+        Ok(keyring.lock(unit.as_ref()))
+    }
+
+    pub fn select(&self, target: &str) -> Result<Address, ControlError> {
+        self.rescan();
+        let address = match target.parse::<Address>() {
+            Ok(address) => {
+                if !self.keyring.lock().unwrap().contains(address) {
+                    return Err(ControlError::new(format!("{address} isn't in any known keystore")));
+                }
+                address
+            }
+            Err(_) => {
+                let unit = self.keyring.lock().unwrap().resolve(target)?;
+                match &unit {
+                    Unit::Foundry(k) => k.address.ok_or_else(|| {
+                        ControlError::new(format!(
+                            "the address of {} is unknown until it's unlocked once",
+                            unit.label()
+                        ))
+                    })?,
+                    Unit::Frame(s) => s.addresses[0],
+                }
+            }
+        };
+        self.state.lock().unwrap().selected = Some(address);
+        self.save_state();
+        self.emit(WalletEvent::AccountsChanged);
+        Ok(address)
+    }
+
+    /// The signing key for an account: the unlocked one, or a one-off decrypt with `password`.
+    async fn signer(&self, address: Address, password: Option<String>) -> Result<PrivateKeySigner, ControlError> {
+        if let Some(signer) = self.keyring.lock().unwrap().signer(address) {
+            return Ok(signer);
+        }
+        let Some(password) = password else {
+            return Err(ControlError { code: ControlError::LOCKED, message: format!("{address} is locked") });
+        };
+        let unit = self
+            .keyring
+            .lock()
+            .unwrap()
+            .unit_for(address)
+            .cloned()
+            .ok_or_else(|| ControlError::new(format!("no keystore holds {address}")))?;
+        decrypt(unit, password)
+            .await?
+            .into_iter()
+            .find(|s| s.address() == address)
+            .ok_or_else(|| ControlError::new(format!("keystore doesn't hold {address}")))
+    }
+
+    // ---- queue ----
+
+    pub fn reject(&self, id: u64) -> bool {
+        self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected")
+    }
+
+    pub async fn approve(&self, params: ApproveParams) -> Result<Value, ControlError> {
+        let (item, payload) = if params.dry_run {
+            self.queue.get(params.id).ok_or_else(|| ControlError::new(format!("no queued request #{}", params.id)))?
+        } else {
+            self.queue.claim(params.id)?
+        };
+        let result = self.approve_inner(&params, payload).await;
+        if !params.dry_run {
+            match &result {
+                Ok((value, _)) => {
+                    self.queue.resolve(item.id, Ok(value.clone()), "approved");
+                }
+                Err((err, payload)) => {
+                    let note = (err.code != ControlError::LOCKED).then(|| format!("approval failed: {}", err.message));
+                    self.queue.release(item.id, note, payload.clone());
+                }
+            }
+        }
+        result.map(|(_, response)| response).map_err(|(err, _)| err)
+    }
+
+    /// Returns `(value for the dapp, response for the CLI)`, or the error plus an updated payload
+    /// to keep (e.g. a refreshed nonce or applied fee edits).
+    async fn approve_inner(
+        &self,
+        params: &ApproveParams,
+        payload: Payload,
+    ) -> Result<(Value, Value), (ControlError, Option<Payload>)> {
+        if !params.overrides.is_empty() && !matches!(payload, Payload::Transaction(_)) {
+            return Err((ControlError::new("fee flags only apply to transactions"), None));
+        }
+        let err = |e: ControlError| (e, None);
+        match payload {
+            Payload::Transaction(tx) => self.approve_tx(params, *tx).await,
+            Payload::Sign { address, message } => {
+                let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": needs_password })));
+                }
+                let signer = self.signer(address, params.password.clone()).await.map_err(err)?;
+                let sig = signer.sign_message(&message).await.map_err(|e| err(ControlError::new(e.to_string())))?;
+                let sig = Bytes::from(sig.as_bytes().to_vec());
+                Ok((json!(sig), json!({ "signature": sig })))
+            }
+            Payload::TypedData { address, data } => {
+                let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": needs_password })));
+                }
+                let signer = self.signer(address, params.password.clone()).await.map_err(err)?;
+                let sig = signer
+                    .sign_dynamic_typed_data(&data)
+                    .await
+                    .map_err(|e| err(ControlError::new(e.to_string())))?;
+                let sig = Bytes::from(sig.as_bytes().to_vec());
+                Ok((json!(sig), json!({ "signature": sig })))
+            }
+            Payload::Access { address, origin } => {
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": false })));
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                self.state.lock().unwrap().permissions.entry(address).or_default().insert(origin.clone(), now);
+                self.save_state();
+                self.emit(WalletEvent::AccountsChanged);
+                Ok((json!(true), json!({ "granted": origin, "account": address })))
+            }
+            Payload::AddChain { origin, chain_id, chain } => {
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": false })));
+                }
+                self.state.lock().unwrap().custom_chains.insert(chain_id, chain);
+                self.save_state();
+                self.emit(WalletEvent::ChainsChanged);
+                self.set_origin_chain(&origin, chain_id);
+                Ok((Value::Null, json!({ "added": chain_id })))
+            }
+            Payload::Extension { id } => {
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": false })));
+                }
+                self.state.lock().unwrap().known_extensions.insert(id.clone(), true);
+                self.save_state();
+                Ok((json!(true), json!({ "extension": id })))
+            }
+        }
+    }
+
+    async fn approve_tx(
+        &self,
+        params: &ApproveParams,
+        original: tx::PreparedTx,
+    ) -> Result<(Value, Value), (ControlError, Option<Payload>)> {
+        let (mut tx, changes) =
+            params.overrides.apply(&original).map_err(|e| (ControlError::new(e), None))?;
+        let provider = self.provider(tx.chain_id).map_err(|e| (e.into(), None))?;
+        let from = tx.from();
+
+        let mut notes = vec![];
+        if !params.dry_run
+            && !tx.caller_set.contains(&"nonce")
+            && let Ok(pending) = provider.get_transaction_count(from).pending().await
+            && tx.request.nonce.is_some_and(|n| pending > n)
+        {
+            notes.push(format!("nonce bumped {} → {pending}", tx.request.nonce.unwrap()));
+            tx.request.nonce = Some(pending);
+        }
+        if let Ok(balance) = provider.get_balance(from).await {
+            tx.balance = Some(balance);
+        }
+
+        let mut warnings = vec![];
+        if let (Some(gas), Some(estimate)) = (tx.request.gas, tx.estimate)
+            && gas < estimate
+        {
+            warnings.push(format!("gas limit {gas} is below the estimate {estimate}"));
+        }
+        if let (Some(cost), Some(balance)) = (tx.max_cost(), tx.balance)
+            && balance < cost
+        {
+            warnings.push(format!(
+                "balance {} {sym} is below the max cost {} {sym}",
+                eth(balance),
+                eth(cost),
+                sym = tx.symbol
+            ));
+        }
+        if let Some(reason) = &tx.simulation {
+            warnings.push(format!("simulation failed: {reason}"));
+        }
+        let needs_password = !self.keyring.lock().unwrap().is_unlocked(from);
+        let preview = json!({
+            "changes": changes,
+            "notes": notes,
+            "warnings": warnings,
+            "maxCost": tx.max_cost().map(|c| format!("{} {}", eth(c), tx.symbol)),
+            "balance": tx.balance.map(|b| format!("{} {}", eth(b), tx.symbol)),
+            "needsPassword": needs_password,
+            "details": tx.details(),
+        });
+        if params.dry_run {
+            return Ok((Value::Null, preview));
+        }
+
+        for (field, before, after) in &changes {
+            self.queue.note(params.id, format!("{field}: {before} → {after}"));
+        }
+        for note in notes {
+            self.queue.note(params.id, note);
+        }
+        let keep = Some(Payload::Transaction(Box::new(tx.clone())));
+        let signer = match self.signer(from, params.password.clone()).await {
+            Ok(signer) => signer,
+            Err(e) => return Err((e, keep)),
+        };
+        let raw = match tx::sign(&tx, signer).await {
+            Ok(raw) => raw,
+            Err(e) => return Err((ControlError::new(e), keep)),
+        };
+        if !tx.send {
+            return Ok((json!(raw), json!({ "raw": raw })));
+        }
+        match provider.send_raw_transaction(&raw).await {
+            Ok(pending) => {
+                let hash = *pending.tx_hash();
+                tracing::info!(%hash, "transaction sent");
+                Ok((json!(hash), json!({ "hash": hash, "chainId": tx.chain_id })))
+            }
+            Err(e) => Err((ControlError::new(format!("broadcast failed: {}", RpcError::from_transport(e).message)), keep)),
+        }
+    }
+}
+
+async fn decrypt(unit: Unit, password: String) -> Result<Vec<PrivateKeySigner>, ControlError> {
+    let password = zeroize::Zeroizing::new(password);
+    tokio::task::spawn_blocking(move || unit.unlock(&password))
+        .await
+        .map_err(|e| ControlError::new(e.to_string()))?
+        .map_err(Into::into)
+}

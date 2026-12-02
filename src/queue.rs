@@ -1,0 +1,255 @@
+//! Requests waiting for approval. The RPC call that created an item stays open until the item is
+//! approved, rejected or expires. If the caller goes away first, the item is dropped.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use alloy::{
+    dyn_abi::TypedData,
+    primitives::{Address, Bytes},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, watch};
+
+use crate::{config::ChainConfig, rpc::RpcError, tx::PreparedTx};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Transaction,
+    Sign,
+    TypedData,
+    Access,
+    AddChain,
+    Extension,
+}
+
+/// What approving an item has to act on.
+#[derive(Debug, Clone)]
+pub enum Payload {
+    Transaction(Box<PreparedTx>),
+    Sign { address: Address, message: Bytes },
+    TypedData { address: Address, data: Box<TypedData> },
+    Access { address: Address, origin: String },
+    AddChain { origin: String, chain_id: u64, chain: ChainConfig },
+    Extension { id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub id: u64,
+    pub kind: Kind,
+    pub origin: String,
+    pub method: String,
+    pub account: Option<Address>,
+    pub chain_id: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub summary: String,
+    /// `[label, value]` rows for display.
+    pub details: Vec<(String, String)>,
+    /// Kind-specific machine-readable data (decoded call, typed data, fee fields…).
+    pub data: Value,
+    pub history: Vec<String>,
+}
+
+pub type Outcome = Result<Value, RpcError>;
+
+struct Entry {
+    item: Item,
+    payload: Payload,
+    dedupe: Option<String>,
+    busy: bool,
+    outcome: watch::Sender<Option<Outcome>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+pub enum QueueEvent {
+    Added { item: Item },
+    Updated { item: Item },
+    Removed { id: u64, reason: String },
+}
+
+pub struct Queue {
+    entries: Mutex<BTreeMap<u64, Entry>>,
+    next_id: AtomicU64,
+    timeout: Duration,
+    pub events: broadcast::Sender<QueueEvent>,
+}
+
+pub struct NewItem {
+    pub kind: Kind,
+    pub origin: String,
+    pub method: String,
+    pub account: Option<Address>,
+    pub chain_id: u64,
+    pub summary: String,
+    pub details: Vec<(String, String)>,
+    pub data: Value,
+    pub payload: Payload,
+    /// Requests with the same key share one item, like Frame's pending permission checks.
+    pub dedupe: Option<String>,
+}
+
+impl Queue {
+    pub fn new(timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            timeout,
+            events: broadcast::channel(256).0,
+        })
+    }
+
+    pub fn find_dedupe(self: &Arc<Self>, key: &str) -> Option<Waiter> {
+        let entries = self.entries.lock().unwrap();
+        let (id, entry) = entries.iter().find(|(_, e)| e.dedupe.as_deref() == Some(key))?;
+        Some(Waiter { queue: self.clone(), id: *id, rx: Some(entry.outcome.subscribe()) })
+    }
+
+    /// Adds an item, or joins a pending one with the same dedupe key.
+    pub fn push(self: &Arc<Self>, new: NewItem) -> Waiter {
+        if let Some(key) = &new.dedupe
+            && let Some(waiter) = self.find_dedupe(key)
+        {
+            return waiter;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let now = now_secs();
+        let item = Item {
+            id,
+            kind: new.kind,
+            origin: new.origin,
+            method: new.method,
+            account: new.account,
+            chain_id: new.chain_id,
+            created_at: now,
+            expires_at: now + self.timeout.as_secs(),
+            summary: new.summary,
+            details: new.details,
+            data: new.data,
+            history: vec![],
+        };
+        let (tx, rx) = watch::channel(None);
+        let _ = self.events.send(QueueEvent::Added { item: item.clone() });
+        self.entries.lock().unwrap().insert(
+            id,
+            Entry { item, payload: new.payload, dedupe: new.dedupe, busy: false, outcome: tx },
+        );
+        Waiter { queue: self.clone(), id, rx: Some(rx) }
+    }
+
+    pub fn list(&self) -> Vec<Item> {
+        self.entries.lock().unwrap().values().map(|e| e.item.clone()).collect()
+    }
+
+    pub fn get(&self, id: u64) -> Option<(Item, Payload)> {
+        self.entries.lock().unwrap().get(&id).map(|e| (e.item.clone(), e.payload.clone()))
+    }
+
+    /// Claims an item for approval so two approvals can't run at once.
+    pub fn claim(&self, id: u64) -> Result<(Item, Payload), String> {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get_mut(&id).ok_or_else(|| format!("no queued request #{id}"))?;
+        if entry.busy {
+            return Err(format!("request #{id} is already being approved"));
+        }
+        entry.busy = true;
+        Ok((entry.item.clone(), entry.payload.clone()))
+    }
+
+    /// Releases a claim after a failed approval, recording why.
+    pub fn release(&self, id: u64, note: Option<String>, payload: Option<Payload>) {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&id) {
+            entry.busy = false;
+            if let Some(payload) = payload {
+                entry.payload = payload;
+            }
+            if let Some(note) = note {
+                entry.item.history.push(note);
+                let _ = self.events.send(QueueEvent::Updated { item: entry.item.clone() });
+            }
+        }
+    }
+
+    pub fn note(&self, id: u64, note: String) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(&id) {
+            entry.item.history.push(note);
+        }
+    }
+
+    /// Answers everyone waiting on the item and removes it.
+    pub fn resolve(&self, id: u64, outcome: Outcome, reason: &str) -> bool {
+        let Some(entry) = self.entries.lock().unwrap().remove(&id) else { return false };
+        let _ = entry.outcome.send(Some(outcome));
+        let _ = self.events.send(QueueEvent::Removed { id, reason: reason.into() });
+        true
+    }
+
+    pub fn ids(&self) -> Vec<u64> {
+        self.entries.lock().unwrap().keys().copied().collect()
+    }
+
+    fn abandon(&self, id: u64) {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&id)
+            && entry.outcome.receiver_count() == 0
+            && !entry.busy
+        {
+            entries.remove(&id);
+            drop(entries);
+            let _ = self.events.send(QueueEvent::Removed { id, reason: "caller disconnected".into() });
+        }
+    }
+}
+
+/// Held by the RPC call that's waiting on an item. Dropping it (caller gone, request cancelled)
+/// removes the item unless someone else is still waiting on it.
+pub struct Waiter {
+    queue: Arc<Queue>,
+    pub id: u64,
+    rx: Option<watch::Receiver<Option<Outcome>>>,
+}
+
+impl Waiter {
+    pub async fn wait(mut self) -> Outcome {
+        // The receiver stays in `self` so that `Drop` sees it released if this future is cancelled.
+        let timeout = self.queue.timeout;
+        let rx = self.rx.as_mut().unwrap();
+        let result = tokio::time::timeout(timeout, async {
+            rx.wait_for(|o| o.is_some()).await.map(|o| o.clone().unwrap())
+        })
+        .await;
+        match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err(RpcError::rejected("Request was dropped")),
+            Err(_) => {
+                self.rx = None;
+                if self.queue.resolve(self.id, Err(RpcError::rejected("Request expired")), "expired") {
+                    tracing::info!(id = self.id, "queued request expired");
+                }
+                Err(RpcError::rejected("Request expired"))
+            }
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        drop(self.rx.take());
+        self.queue.abandon(self.id);
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
