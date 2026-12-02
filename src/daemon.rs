@@ -6,11 +6,11 @@ use std::{
 
 use alloy::{
     primitives::{Address, Bytes},
-    providers::{DynProvider, Provider, ProviderBuilder},
+    providers::{DynProvider, Provider, ProviderBuilder, WsConnect},
     signers::{Signer, local::PrivateKeySigner},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -85,6 +85,7 @@ pub struct Daemon {
     pub sigs: SignatureDb,
     pub events: broadcast::Sender<WalletEvent>,
     providers: Mutex<HashMap<u64, DynProvider>>,
+    ws_providers: tokio::sync::Mutex<HashMap<u64, DynProvider>>,
 }
 
 impl Daemon {
@@ -97,6 +98,7 @@ impl Daemon {
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,
             providers: Mutex::default(),
+            ws_providers: Default::default(),
             config,
             paths,
         };
@@ -153,6 +155,35 @@ impl Daemon {
         let provider = ProviderBuilder::new().disable_recommended_fillers().connect_http(url).erased();
         self.providers.lock().unwrap().insert(chain_id, provider.clone());
         Ok(provider)
+    }
+
+    /// A WebSocket provider for the chain's `ws` URL, connected on first use.
+    pub async fn ws_provider(&self, chain_id: u64) -> Result<DynProvider, RpcError> {
+        let mut providers = self.ws_providers.lock().await;
+        if let Some(provider) = providers.get(&chain_id) {
+            return Ok(provider.clone());
+        }
+        let chain = self.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+        let url = chain.ws.ok_or_else(|| RpcError::internal(format!("chain {chain_id} has no `ws` URL")))?;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_ws(WsConnect::new(url))
+            .await
+            .map_err(RpcError::from_transport)?
+            .erased();
+        providers.insert(chain_id, provider.clone());
+        Ok(provider)
+    }
+
+    /// Sends a raw JSON-RPC request to the chain's upstream.
+    pub async fn raw(&self, chain_id: u64, method: &str, params: Value) -> Result<Value, RpcError> {
+        let provider = self.provider(chain_id)?;
+        let params = RawValue::from_string(params.to_string()).map_err(|e| RpcError::internal(e.to_string()))?;
+        let result = provider
+            .raw_request_dyn(method.to_owned().into(), &params)
+            .await
+            .map_err(RpcError::from_transport)?;
+        serde_json::from_str(result.get()).map_err(|e| RpcError::internal(e.to_string()))
     }
 
     // ---- origins ----

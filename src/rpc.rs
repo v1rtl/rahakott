@@ -8,19 +8,18 @@ use std::{collections::HashMap, sync::{Arc, Mutex}};
 use alloy::{
     dyn_abi::TypedData,
     primitives::{Address, Bytes, Signature},
-    providers::Provider,
     rpc::types::TransactionRequest,
     transports::{RpcError as TransportRpcError, TransportError},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     config::ChainConfig,
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
-    tx,
+    subscriptions, tx,
 };
 
 pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
@@ -131,6 +130,8 @@ fn invalid_origin(origin: &str) -> bool {
 pub struct Conn {
     /// subscription id -> (type, origin)
     pub subs: Mutex<HashMap<String, (String, String)>>,
+    /// Upstream chain subscriptions; dropping a sender stops that subscription.
+    pub upstream: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub out: mpsc::UnboundedSender<String>,
 }
 
@@ -321,24 +322,20 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
         }
         // No token tracking yet; acknowledge like a wallet that already knows the asset.
         "wallet_watchAsset" | "eth_watchAsset" => Ok(json!(true)),
-        "eth_subscribe" => subscribe(ctx, &p).await,
+        "eth_subscribe" => subscribe(d, ctx, p).await,
         "eth_unsubscribe" => {
             let Some(conn) = &ctx.conn else { return Ok(json!(false)) };
             let id = p.first().and_then(Value::as_str).unwrap_or_default();
-            Ok(json!(conn.subs.lock().unwrap().remove(id).is_some()))
+            let local = conn.subs.lock().unwrap().remove(id).is_some();
+            let upstream = conn.upstream.lock().unwrap().remove(id).is_some();
+            Ok(json!(local || upstream))
         }
         _ => proxy(d, ctx.chain_id, method, &params).await,
     }
 }
 
 async fn proxy(d: &Arc<Daemon>, chain_id: u64, method: &str, params: &Value) -> Result<Value, RpcError> {
-    let provider = d.provider(chain_id)?;
-    let raw = RawValue::from_string(params.to_string()).map_err(|e| RpcError::internal(e.to_string()))?;
-    let result = provider
-        .raw_request_dyn(method.to_owned().into(), &raw)
-        .await
-        .map_err(RpcError::from_transport)?;
-    serde_json::from_str(result.get()).map_err(|e| RpcError::internal(e.to_string()))
+    d.raw(chain_id, method, params.clone()).await
 }
 
 /// The account a signing request names must be the selected one, since that's what the origin
@@ -497,6 +494,7 @@ async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<
         name: p["chainName"].as_str().unwrap_or("Unnamed chain").into(),
         rpc: rpc.into(),
         symbol: p["nativeCurrency"]["symbol"].as_str().unwrap_or("ETH").into(),
+        ws: None,
         explorer: p["blockExplorerUrls"].get(0).and_then(Value::as_str).map(Into::into),
     };
     let mut details = vec![
@@ -523,16 +521,18 @@ async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<
     waiter.wait().await
 }
 
-async fn subscribe(ctx: &Ctx, p: &[Value]) -> Result<Value, RpcError> {
-    let kind = p.first().and_then(Value::as_str).unwrap_or_default();
+async fn subscribe(d: &Arc<Daemon>, ctx: &Ctx, p: Vec<Value>) -> Result<Value, RpcError> {
+    let kind = p.first().and_then(Value::as_str).unwrap_or_default().to_owned();
     let Some(conn) = &ctx.conn else {
         return Err(RpcError::new(-32601, "subscriptions require a WebSocket connection"));
     };
-    if !SUBSCRIPTIONS.contains(&kind) {
-        return Err(RpcError::new(-32601, format!("subscription `{kind}` is not supported")));
-    }
     let id = format!("0x{}", uuid::Uuid::new_v4().simple());
-    conn.subs.lock().unwrap().insert(id.clone(), (kind.into(), ctx.origin.clone()));
+    if SUBSCRIPTIONS.contains(&kind.as_str()) {
+        conn.subs.lock().unwrap().insert(id.clone(), (kind, ctx.origin.clone()));
+    } else {
+        let cancel = subscriptions::start(d, ctx.chain_id, p, id.clone(), conn.out.clone()).await?;
+        conn.upstream.lock().unwrap().insert(id.clone(), cancel);
+    }
     Ok(json!(id))
 }
 

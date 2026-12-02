@@ -80,7 +80,7 @@ async fn ws_handler(
 async fn connection(d: Arc<Daemon>, socket: WebSocket, origin: Option<String>, extension: Option<rpc::Extension>) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
-    let conn = Arc::new(Conn { subs: Default::default(), out });
+    let conn = Arc::new(Conn { subs: Default::default(), upstream: Default::default(), out });
     let source = Arc::new(Source { header_origin: origin, extension, conn: Some(conn.clone()) });
 
     let writer = tokio::spawn(async move {
@@ -127,6 +127,7 @@ async fn connection(d: Arc<Daemon>, socket: WebSocket, origin: Option<String>, e
         });
     }
     requests.abort_all();
+    conn.upstream.lock().unwrap().clear();
     notifier.abort();
     writer.abort();
 }

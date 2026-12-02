@@ -46,6 +46,9 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 pub struct ChainConfig {
     pub name: String,
     pub rpc: String,
+    /// WebSocket endpoint, used for `eth_subscribe` (otherwise subscriptions are polled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<String>,
     #[serde(default = "default_symbol")]
     pub symbol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +68,8 @@ pub struct Config {
     pub default_chain: u64,
     /// How long a queued request waits for approval before it's rejected.
     pub request_timeout_secs: u64,
+    /// How often polled subscriptions check the chain.
+    pub poll_interval_ms: u64,
     pub foundry_keystores: Vec<PathBuf>,
     pub frame_signers: Option<PathBuf>,
     /// Foundry's signature cache, shared with `cast`.
@@ -84,6 +89,7 @@ impl Default for Config {
                 rpc: "https://ethereum-rpc.publicnode.com".into(),
                 symbol: "ETH".into(),
                 explorer: Some("https://etherscan.io".into()),
+                ws: None,
             },
         );
         chains.insert(
@@ -93,12 +99,14 @@ impl Default for Config {
                 rpc: "https://ethereum-sepolia-rpc.publicnode.com".into(),
                 symbol: "ETH".into(),
                 explorer: Some("https://sepolia.etherscan.io".into()),
+                ws: None,
             },
         );
         Self {
             listen: "127.0.0.1:1248".parse().unwrap(),
             default_chain: 1,
             request_timeout_secs: 600,
+            poll_interval_ms: 2000,
             foundry_keystores: vec!["~/.foundry/keystores".into()],
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),
