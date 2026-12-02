@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod daemon;
 mod decode;
+mod etherscan;
 mod keyring;
 mod keystore;
 mod queue;

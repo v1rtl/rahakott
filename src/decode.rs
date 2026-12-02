@@ -17,12 +17,25 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::etherscan::VerifiedContract;
+
 const SELECTOR_LOOKUP_URL: &str = "https://api.4byte.sourcify.dev/signature-database/v1/lookup";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Arg {
+    /// Empty when the signature came from the signature database.
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub value: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecodedCall {
     pub signature: String,
-    pub args: Vec<(String, String)>,
+    pub args: Vec<Arg>,
+    /// Verified contract that defines the function, when the ABI came from Etherscan.
+    pub contract: Option<String>,
     /// Other signatures that also decode this calldata.
     pub alternatives: Vec<String>,
     #[serde(skip)]
@@ -90,13 +103,26 @@ impl SignatureDb {
     }
 
     /// Decodes revert data: `Error(string)`, `Panic(uint256)`, or a custom error.
-    pub async fn decode_revert(&self, data: &[u8]) -> String {
+    /// Decodes revert data: a custom error from the verified ABI, `Error(string)`,
+    /// `Panic(uint256)`, or a custom error from the signature database.
+    pub async fn decode_revert(&self, data: &[u8], contract: Option<&VerifiedContract>) -> String {
         if data.is_empty() {
             return "reverted without data".into();
         }
         let Some(selector) = data.get(..4).map(Selector::from_slice) else {
             return format!("reverted with 0x{}", hex::encode(data));
         };
+        if let Some(error) = contract.and_then(|c| c.error(selector))
+            && let Ok(values) = error.abi_decode_input(&data[4..])
+        {
+            let args: Vec<String> = error
+                .inputs
+                .iter()
+                .zip(&values)
+                .map(|(p, v)| if p.name.is_empty() { format_value(v) } else { format!("{}: {}", p.name, format_value(v)) })
+                .collect();
+            return format!("{}({})", error.name, args.join(", "));
+        }
         let builtin = match selector.0 {
             [0x08, 0xc3, 0x79, 0xa0] => Some("Error(string)".to_owned()),
             [0x4e, 0x48, 0x7b, 0x71] => Some("Panic(uint256)".to_owned()),
@@ -110,7 +136,7 @@ impl SignatureDb {
             Some(call) => format!(
                 "{}({})",
                 call.signature.split('(').next().unwrap_or_default(),
-                call.args.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(", ")
+                call.args.iter().map(|a| a.value.as_str()).collect::<Vec<_>>().join(", ")
             ),
             None => format!("reverted with 0x{}", hex::encode(data)),
         }
@@ -188,22 +214,29 @@ impl SignatureDb {
     }
 }
 
+/// Decodes calldata against a known function, e.g. from a verified ABI.
+pub fn decode_function(func: &Function, data: &[u8], contract: Option<String>) -> Option<DecodedCall> {
+    let values = func.abi_decode_input(data.get(4..)?).ok()?;
+    // Same rule as Foundry: a decode that yields nothing only counts for a bare selector.
+    if values.is_empty() && data.len() > 4 {
+        return None;
+    }
+    let args = func
+        .inputs
+        .iter()
+        .zip(&values)
+        .map(|(param, value)| Arg {
+            name: param.name.clone(),
+            ty: param.selector_type().into_owned(),
+            value: format_value(value),
+        })
+        .collect();
+    Some(DecodedCall { signature: func.signature(), args, contract, alternatives: vec![], values })
+}
+
 fn decode_with(candidates: &[String], data: &[u8]) -> Option<DecodedCall> {
-    let mut decoded = candidates.iter().filter_map(|sig| {
-        let func = Function::parse(sig).ok()?;
-        let values = func.abi_decode_input(&data[4..]).ok()?;
-        // Same rule as Foundry: a decode that yields nothing only counts for a bare selector.
-        if values.is_empty() && data.len() > 4 {
-            return None;
-        }
-        let args = func
-            .inputs
-            .iter()
-            .zip(&values)
-            .map(|(param, value)| (param.selector_type().into_owned(), format_value(value)))
-            .collect();
-        Some(DecodedCall { signature: func.signature(), args, alternatives: vec![], values })
-    });
+    let mut decoded =
+        candidates.iter().filter_map(|sig| decode_function(&Function::parse(sig).ok()?, data, None));
     let mut first = decoded.next()?;
     first.alternatives = decoded.map(|d| d.signature).collect();
     Some(first)
@@ -256,8 +289,8 @@ mod tests {
         let data = hex::decode("a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660000000000000000000000000000000000000000000000000de0b6b3a7640000").unwrap();
         let call = decode_with(&["transfer(address,uint256)".into(), "bogus(uint8)".into()], &data).unwrap();
         assert_eq!(call.signature, "transfer(address,uint256)");
-        assert_eq!(call.args[0].1, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
-        assert_eq!(call.args[1].1, "1000000000000000000 [1e18]");
+        assert_eq!(call.args[0].value, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        assert_eq!(call.args[1].value, "1000000000000000000 [1e18]");
     }
 
     #[test]

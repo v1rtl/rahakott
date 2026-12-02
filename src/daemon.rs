@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use crate::{
     config::{ChainConfig, Config, Paths},
     decode::SignatureDb,
+    etherscan::Etherscan,
     keyring::{AccountView, Keyring, Unit},
     queue::{Payload, Queue},
     rpc::RpcError,
@@ -83,6 +84,7 @@ pub struct Daemon {
     pub keyring: Mutex<Keyring>,
     pub queue: Arc<Queue>,
     pub sigs: SignatureDb,
+    pub etherscan: Etherscan,
     pub events: broadcast::Sender<WalletEvent>,
     providers: Mutex<HashMap<u64, DynProvider>>,
     ws_providers: tokio::sync::Mutex<HashMap<u64, DynProvider>>,
@@ -94,6 +96,7 @@ impl Daemon {
         let daemon = Self {
             queue: Queue::new(Duration::from_secs(config.request_timeout_secs)),
             sigs: SignatureDb::new(config.signature_cache(), config.offline),
+            etherscan: Etherscan::new(config.etherscan_api_key(), config.etherscan_cache(), config.etherscan_api_url.clone()),
             state: Mutex::new(state),
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,
