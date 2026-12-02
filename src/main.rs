@@ -9,6 +9,7 @@ mod queue;
 mod rpc;
 mod server;
 mod state;
+mod subscriptions;
 mod tx;
 
 use std::path::PathBuf;
