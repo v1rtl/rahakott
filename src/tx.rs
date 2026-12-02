@@ -7,7 +7,7 @@ use alloy::{
     network::{EthereumWallet, NetworkTransactionBuilder},
     primitives::{Address, Bytes, Selector, TxKind, U256, utils::format_units},
     providers::{DynProvider, Provider},
-    rpc::types::TransactionRequest,
+    rpc::types::{TransactionRequest, state::StateOverride},
     signers::local::PrivateKeySigner,
     transports::TransportError,
 };
@@ -16,8 +16,9 @@ use serde_json::json;
 
 use crate::{
     assets::IERC20,
+    daemon::Daemon,
     decode::{DecodedCall, SignatureDb, decode_function},
-    etherscan::{Etherscan, VerifiedContract},
+    etherscan::VerifiedContract,
     rpc::RpcError,
 };
 
@@ -193,16 +194,25 @@ impl PreparedTx {
     }
 }
 
+/// How to simulate a transaction that can't run as-is yet, e.g. one that also delegates the
+/// account with EIP-7702: state overrides that stand in for the change, and gas it will add.
+#[derive(Debug, Default, Clone)]
+pub struct Simulation {
+    pub overrides: Option<StateOverride>,
+    pub extra_gas: u64,
+}
+
 /// Fills in everything the caller left out and simulates the transaction.
 pub async fn prepare(
-    provider: &DynProvider,
-    sigs: &SignatureDb,
-    etherscan: &Etherscan,
+    d: &Daemon,
     mut req: TransactionRequest,
     chain_id: u64,
-    symbol: String,
     send: bool,
+    sim: Simulation,
 ) -> Result<PreparedTx, RpcError> {
+    let symbol = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?.symbol;
+    let provider = &d.provider(chain_id)?;
+    let (sigs, etherscan) = (&d.sigs, &d.etherscan);
     let from = req.from.ok_or_else(|| RpcError::invalid_params("transaction has no `from`"))?;
     let mut caller_set = vec![];
     for (field, set) in [
@@ -239,8 +249,8 @@ pub async fn prepare(
         _ => None,
     };
     let mut simulation = None;
-    let estimate = match provider.estimate_gas(req.clone()).await {
-        Ok(gas) => Some(gas),
+    let estimate = match provider.estimate_gas(req.clone()).overrides_opt(sim.overrides.clone()).await {
+        Ok(gas) => Some(gas + sim.extra_gas),
         Err(err) => {
             simulation = Some(describe_failure(sigs, verified.as_deref(), &err).await);
             None
@@ -250,7 +260,7 @@ pub async fn prepare(
         req.gas = estimate;
     }
     if simulation.is_none()
-        && let Err(err) = provider.call(req.clone()).await
+        && let Err(err) = provider.call(req.clone()).overrides_opt(sim.overrides.clone()).await
     {
         simulation = Some(describe_failure(sigs, verified.as_deref(), &err).await);
     }

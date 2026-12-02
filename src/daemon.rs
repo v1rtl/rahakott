@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     assets::{self, Token},
+    batch::{self, Bundle, PreparedBatch},
     config::{ChainConfig, Config, Paths},
     decode::SignatureDb,
     ens::Ens,
@@ -89,6 +90,8 @@ pub struct Daemon {
     pub sigs: SignatureDb,
     pub etherscan: Etherscan,
     pub ens: Ens,
+    /// Submitted `wallet_sendCalls` batches by id.
+    pub bundles: Mutex<HashMap<String, Bundle>>,
     pub events: broadcast::Sender<WalletEvent>,
     /// Wakes the balance tracker early (token added, account switched).
     pub assets_refresh: tokio::sync::Notify,
@@ -103,6 +106,7 @@ impl Daemon {
             queue: Queue::new(Duration::from_secs(config.request_timeout_secs)),
             sigs: SignatureDb::new(config.signature_cache(), config.offline),
             ens: Ens::default(),
+            bundles: Mutex::default(),
             etherscan: Etherscan::new(config.etherscan_api_key(), config.etherscan_cache(), config.etherscan_api_url.clone()),
             state: Mutex::new(state),
             keyring: Mutex::default(),
@@ -366,7 +370,7 @@ impl Daemon {
         self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected")
     }
 
-    pub async fn approve(&self, params: ApproveParams) -> Result<Value, ControlError> {
+    pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {
         let (item, payload) = if params.dry_run {
             self.queue.get(params.id).ok_or_else(|| ControlError::new(format!("no queued request #{}", params.id)))?
         } else {
@@ -390,16 +394,17 @@ impl Daemon {
     /// Returns `(value for the dapp, response for the CLI)`, or the error plus an updated payload
     /// to keep (e.g. a refreshed nonce or applied fee edits).
     async fn approve_inner(
-        &self,
+        self: &Arc<Self>,
         params: &ApproveParams,
         payload: Payload,
     ) -> Result<(Value, Value), (ControlError, Option<Payload>)> {
-        if !params.overrides.is_empty() && !matches!(payload, Payload::Transaction(_)) {
+        if !params.overrides.is_empty() && !matches!(payload, Payload::Transaction(_) | Payload::Calls(_)) {
             return Err((ControlError::new("fee flags only apply to transactions"), None));
         }
         let err = |e: ControlError| (e, None);
         match payload {
             Payload::Transaction(tx) => self.approve_tx(params, *tx).await,
+            Payload::Calls(batch) => self.approve_batch(params, *batch).await,
             Payload::Sign { address, message } => {
                 let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
                 if params.dry_run {
@@ -471,6 +476,50 @@ impl Daemon {
                 self.save_state();
                 Ok((json!(true), json!({ "extension": id })))
             }
+        }
+    }
+
+    async fn approve_batch(
+        self: &Arc<Self>,
+        params: &ApproveParams,
+        batch: PreparedBatch,
+    ) -> Result<(Value, Value), (ControlError, Option<Payload>)> {
+        let (edited, changes) = params.overrides.apply(&batch.tx).map_err(|e| (ControlError::new(e), None))?;
+        let mut warnings = vec![];
+        if let (Some(cost), Some(balance)) = (edited.max_cost(), edited.balance)
+            && batch.mode != batch::Mode::Sequential
+            && balance < cost
+        {
+            warnings.push(format!("balance {} is below the max cost {}", eth(balance), eth(cost)));
+        }
+        if let Some(reason) = &edited.simulation {
+            warnings.push(format!("simulation failed: {reason}"));
+        }
+        if let batch::Mode::Atomic { executor, upgrade: true } = batch.mode {
+            warnings.push(format!("approving delegates {} to {executor} with EIP-7702", batch.from));
+        }
+        if params.dry_run {
+            let mut preview_batch = batch.clone();
+            preview_batch.tx = edited;
+            let mut details = preview_batch.details();
+            self.ens.annotate(self, batch.chain_id, &mut details).await;
+            let needs_password = !self.keyring.lock().unwrap().is_unlocked(batch.from);
+            return Ok((Value::Null, json!({
+                "changes": changes,
+                "warnings": warnings,
+                "needsPassword": needs_password,
+                "details": details,
+            })));
+        }
+        let keep = Some(Payload::Calls(Box::new(batch.clone())));
+        let signer = match self.signer(batch.from, params.password.clone()).await {
+            Ok(signer) => signer,
+            Err(e) => return Err((e, keep)),
+        };
+        let id = batch.id.clone();
+        match batch::submit(self, batch, &params.overrides, signer).await {
+            Ok(response) => Ok((json!({ "id": id }), response)),
+            Err(e) => Err((ControlError::new(e), keep)),
         }
     }
 

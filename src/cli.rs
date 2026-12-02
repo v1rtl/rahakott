@@ -290,6 +290,12 @@ async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
         .await
         .map_err(control)?;
     match () {
+        _ if result.get("bundle").is_some() => {
+            println!("submitted batch {}", result["bundle"].as_str().unwrap_or_default());
+            for hash in result["hashes"].as_array().into_iter().flatten() {
+                println!("sent {}", hash.as_str().unwrap_or_default());
+            }
+        }
         _ if result.get("hash").is_some() => println!("sent {}", result["hash"].as_str().unwrap_or_default()),
         _ if result.get("signature").is_some() => println!("signed {}", result["signature"].as_str().unwrap_or_default()),
         _ if result.get("raw").is_some() => println!("signed {}", result["raw"].as_str().unwrap_or_default()),
