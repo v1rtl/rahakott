@@ -1,0 +1,211 @@
+//! The control socket: a Unix socket (mode 0600) carrying newline-delimited JSON. The CLI, and
+//! later the TUI and GUI, use it to unlock keys and work the queue. Passwords never touch the
+//! TCP JSON-RPC port.
+
+use std::{path::Path, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+use crate::{
+    daemon::{ApproveParams, ControlError, Daemon},
+    rpc::CLIENT_VERSION,
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ControlError>,
+}
+
+pub async fn serve(d: Arc<Daemon>) -> Result<()> {
+    let path = &d.paths.socket;
+    if path.exists() {
+        if UnixStream::connect(path).await.is_ok() {
+            bail!("another rahakott daemon is already running ({})", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    tracing::info!("control socket at {}", path.display());
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let d = d.clone();
+        tokio::spawn(async move {
+            if let Err(err) = client(d, stream).await {
+                tracing::debug!(%err, "control client error");
+            }
+        });
+    }
+}
+
+async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Some(line) = lines.next_line().await? {
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(req) => req,
+            Err(err) => {
+                let res = Response { result: None, error: Some(ControlError::new(err.to_string())) };
+                write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
+                continue;
+            }
+        };
+        if req.method == "queue_subscribe" {
+            let mut events = d.queue.events.subscribe();
+            let ack = Response { result: Some(json!(d.queue.list())), error: None };
+            write.write_all(format!("{}\n", serde_json::to_string(&ack)?).as_bytes()).await?;
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => write.write_all(format!("{}\n", serde_json::to_string(&event)?).as_bytes()).await?,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => return Ok(()),
+                    },
+                    line = lines.next_line() => if line?.is_none() { return Ok(()) },
+                }
+            }
+        }
+        let res = match call(&d, req).await {
+            Ok(result) => Response { result: Some(result), error: None },
+            Err(error) => Response { result: None, error: Some(error) },
+        };
+        write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
+    }
+    Ok(())
+}
+
+fn param<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, ControlError> {
+    serde_json::from_value(params.clone()).map_err(|e| ControlError::new(format!("invalid params: {e}")))
+}
+
+async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
+    #[derive(Deserialize)]
+    struct Target {
+        target: String,
+    }
+    #[derive(Deserialize)]
+    struct OptTarget {
+        target: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Unlock {
+        target: String,
+        password: String,
+    }
+    #[derive(Deserialize)]
+    struct Id {
+        id: u64,
+    }
+    #[derive(Deserialize)]
+    struct Reject {
+        id: Option<u64>,
+        #[serde(default)]
+        all: bool,
+    }
+
+    let p = &req.params;
+    match req.method.as_str() {
+        "status" => Ok(json!({
+            "version": CLIENT_VERSION,
+            "listen": d.config.listen,
+            "pending": d.queue.list().len(),
+            "selected": d.selected(),
+        })),
+        "accounts" => Ok(json!(d.account_views())),
+        "unlock" => {
+            let Unlock { target, password } = param(p)?;
+            Ok(json!(d.unlock(&target, password).await?))
+        }
+        "lock" => {
+            let OptTarget { target } = param(p)?;
+            Ok(json!(d.lock(target.as_deref())?))
+        }
+        "select" => {
+            let Target { target } = param(p)?;
+            Ok(json!(d.select(&target)?))
+        }
+        "queue_list" => Ok(json!(d.queue.list())),
+        "queue_show" => {
+            let Id { id } = param(p)?;
+            let (item, _) = d.queue.get(id).ok_or_else(|| ControlError::new(format!("no queued request #{id}")))?;
+            Ok(json!(item))
+        }
+        "queue_approve" => {
+            let params: ApproveParams = param(p)?;
+            d.approve(params).await
+        }
+        "queue_reject" => {
+            let Reject { id, all } = param(p)?;
+            let ids = match (id, all) {
+                (Some(id), false) => vec![id],
+                (None, true) => d.queue.ids(),
+                _ => return Err(ControlError::new("pass either an id or --all")),
+            };
+            let rejected: Vec<u64> = ids.into_iter().filter(|id| d.reject(*id)).collect();
+            if let Some(id) = id
+                && rejected.is_empty()
+            {
+                return Err(ControlError::new(format!("no queued request #{id}")));
+            }
+            Ok(json!(rejected))
+        }
+        other => Err(ControlError::new(format!("unknown method `{other}`"))),
+    }
+}
+
+/// Client side of the control socket.
+pub struct Client {
+    lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    write: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path).await.with_context(|| {
+            format!("can't reach the daemon at {} — start it with `rahakott daemon`", path.display())
+        })?;
+        let (read, write) = stream.into_split();
+        Ok(Self { lines: BufReader::new(read).lines(), write })
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ControlError> {
+        let req = serde_json::to_string(&Request { method: method.into(), params }).unwrap();
+        let io = |e: std::io::Error| ControlError::new(e.to_string());
+        self.write.write_all(format!("{req}\n").as_bytes()).await.map_err(io)?;
+        let line = self.next_line().await?;
+        let res: Response = serde_json::from_str(&line).map_err(|e| ControlError::new(e.to_string()))?;
+        match (res.result, res.error) {
+            (_, Some(error)) => Err(error),
+            (result, None) => Ok(result.unwrap_or(Value::Null)),
+        }
+    }
+
+    pub async fn next_line(&mut self) -> Result<String, ControlError> {
+        self.lines
+            .next_line()
+            .await
+            .map_err(|e| ControlError::new(e.to_string()))?
+            .ok_or_else(|| ControlError::new("daemon closed the connection"))
+    }
+}

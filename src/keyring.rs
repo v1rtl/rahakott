@@ -1,0 +1,176 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+};
+
+use alloy::{primitives::Address, signers::local::PrivateKeySigner};
+use anyhow::{Result, bail};
+use serde::Serialize;
+
+use crate::keystore::{
+    foundry::{self, FoundryKeystore},
+    frame::{self, FrameSigner, SignerKind},
+};
+
+/// A file that's unlocked as a whole: a Foundry keystore or a Frame signer.
+#[derive(Debug, Clone)]
+pub enum Unit {
+    Foundry(FoundryKeystore),
+    Frame(FrameSigner),
+}
+
+impl Unit {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Foundry(k) => format!("foundry:{}", k.name),
+            Self::Frame(s) => format!("frame:{}", &s.id[..s.id.len().min(8)]),
+        }
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        match self {
+            Self::Foundry(k) => k.name == target || self.label() == target,
+            Self::Frame(s) => {
+                let id = target.strip_prefix("frame:").unwrap_or(target);
+                id.len() >= 4 && s.id.starts_with(id)
+            }
+        }
+    }
+
+    /// Decrypts the unit. CPU-heavy (scrypt), so run it off the async runtime.
+    pub fn unlock(&self, password: &str) -> Result<Vec<PrivateKeySigner>> {
+        match self {
+            Self::Foundry(k) => {
+                let signer = foundry::unlock(&k.path, password)?;
+                if let Some(address) = k.address
+                    && address != signer.address()
+                {
+                    bail!("keystore {} decrypts to {}, not {address}", k.name, signer.address());
+                }
+                Ok(vec![signer])
+            }
+            Self::Frame(s) => s.unlock(password),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountView {
+    pub address: Option<Address>,
+    pub unit: String,
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub unlocked: bool,
+    pub selected: bool,
+}
+
+#[derive(Default)]
+pub struct Keyring {
+    units: Vec<Unit>,
+    unlocked: HashMap<Address, PrivateKeySigner>,
+}
+
+impl Keyring {
+    pub fn rescan(
+        &mut self,
+        foundry_dirs: &[PathBuf],
+        frame_dir: Option<&PathBuf>,
+        foundry_addresses: &BTreeMap<PathBuf, Address>,
+    ) {
+        let mut units: Vec<Unit> = foundry::scan(foundry_dirs)
+            .into_iter()
+            .map(|mut k| {
+                k.address = k.address.or_else(|| foundry_addresses.get(&k.path).copied());
+                Unit::Foundry(k)
+            })
+            .collect();
+        if let Some(dir) = frame_dir {
+            units.extend(frame::scan(dir).into_iter().map(Unit::Frame));
+        }
+        self.units = units;
+    }
+
+    pub fn contains(&self, address: Address) -> bool {
+        self.unit_for(address).is_some()
+    }
+
+    pub fn views(&self, selected: Option<Address>) -> Vec<AccountView> {
+        let mut views = vec![];
+        for unit in &self.units {
+            match unit {
+                Unit::Foundry(k) => views.push(AccountView {
+                    address: k.address,
+                    unit: unit.label(),
+                    source: "foundry",
+                    index: None,
+                    unlocked: k.address.is_some_and(|a| self.unlocked.contains_key(&a)),
+                    selected: k.address.is_some() && k.address == selected,
+                }),
+                Unit::Frame(s) => {
+                    for (index, address) in s.addresses.iter().enumerate() {
+                        views.push(AccountView {
+                            address: Some(*address),
+                            unit: unit.label(),
+                            source: match s.kind {
+                                SignerKind::Seed => "frame-seed",
+                                SignerKind::Ring => "frame-ring",
+                            },
+                            index: (s.kind == SignerKind::Seed).then_some(index),
+                            unlocked: self.unlocked.contains_key(address),
+                            selected: Some(*address) == selected,
+                        });
+                    }
+                }
+            }
+        }
+        views
+    }
+
+    /// Finds the unit a CLI target refers to: an address, a Foundry keystore name, or a Frame
+    /// signer id (or a prefix of at least 4 characters).
+    pub fn resolve(&self, target: &str) -> Result<Unit> {
+        if let Ok(address) = target.parse::<Address>() {
+            return self.unit_for(address).cloned().ok_or_else(|| {
+                anyhow::anyhow!("no keystore holds {address} (Foundry keystores need one unlock by name first)")
+            });
+        }
+        let matches: Vec<&Unit> = self.units.iter().filter(|u| u.matches(target)).collect();
+        match matches.as_slice() {
+            [unit] => Ok((*unit).clone()),
+            [] => bail!("no keystore matches `{target}`"),
+            _ => bail!("`{target}` matches more than one keystore"),
+        }
+    }
+
+    pub fn unit_for(&self, address: Address) -> Option<&Unit> {
+        self.units.iter().find(|unit| match unit {
+            Unit::Foundry(k) => k.address == Some(address),
+            Unit::Frame(s) => s.addresses.contains(&address),
+        })
+    }
+
+    pub fn insert(&mut self, signers: Vec<PrivateKeySigner>) {
+        for signer in signers {
+            self.unlocked.insert(signer.address(), signer);
+        }
+    }
+
+    pub fn signer(&self, address: Address) -> Option<PrivateKeySigner> {
+        self.unlocked.get(&address).cloned()
+    }
+
+    pub fn is_unlocked(&self, address: Address) -> bool {
+        self.unlocked.contains_key(&address)
+    }
+
+    /// Locks one unit, or everything when `unit` is `None`. Returns the addresses locked.
+    pub fn lock(&mut self, unit: Option<&Unit>) -> Vec<Address> {
+        let addresses: Vec<Address> = match unit {
+            None => self.unlocked.keys().copied().collect(),
+            Some(Unit::Foundry(k)) => k.address.into_iter().collect(),
+            Some(Unit::Frame(s)) => s.addresses.clone(),
+        };
+        addresses.into_iter().filter(|a| self.unlocked.remove(a).is_some()).collect()
+    }
+}

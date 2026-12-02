@@ -1,0 +1,645 @@
+//! The dapp-facing JSON-RPC API. Request handling follows Frame's `main/api/ws.ts` and
+//! `origins.ts` so the Frame Companion extension works unmodified: origins come from the
+//! `Origin` header or the extension's `__frameOrigin`, each origin has its own chain, and
+//! protected methods require the origin to be approved for the selected account.
+
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+
+use alloy::{
+    dyn_abi::TypedData,
+    primitives::{Address, Bytes, Signature},
+    providers::Provider,
+    rpc::types::TransactionRequest,
+    transports::{RpcError as TransportRpcError, TransportError},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
+use tokio::sync::mpsc;
+
+use crate::{
+    config::ChainConfig,
+    daemon::{Daemon, WalletEvent},
+    queue::{Kind, NewItem, Payload},
+    tx,
+};
+
+pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
+
+/// Methods that need the origin to be approved (Frame's `protectedMethods.ts`).
+const PROTECTED: &[&str] = &[
+    "eth_coinbase",
+    "eth_accounts",
+    "eth_requestAccounts",
+    "eth_sendTransaction",
+    "eth_signTransaction",
+    "eth_sendRawTransaction",
+    "personal_sign",
+    "personal_ecRecover",
+    "eth_sign",
+    "eth_signTypedData",
+    "eth_signTypedData_v1",
+    "eth_signTypedData_v3",
+    "eth_signTypedData_v4",
+    "wallet_addEthereumChain",
+    "wallet_getEthereumChains",
+    "wallet_getAssets",
+    "wallet_watchAsset",
+    "wallet_requestPermissions",
+];
+
+const SUBSCRIPTIONS: &[&str] =
+    &["accountsChanged", "chainChanged", "networkChanged", "chainsChanged", "assetsChanged"];
+
+const FRAME_EXTENSION: &str = "frame-extension";
+const CHROME_EXTENSION_ID: &str = "ldcoohedfbjoobcadoglnnmmfbdlmmhf";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), data: None }
+    }
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self::new(4001, message)
+    }
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(4100, message)
+    }
+    pub fn unknown_chain(chain_id: u64) -> Self {
+        Self::new(4902, format!("Unrecognized chain ID {chain_id:#x}; add it to the rahakott config"))
+    }
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(-32602, message)
+    }
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(-32603, message)
+    }
+    pub fn from_transport(err: TransportError) -> Self {
+        match err {
+            TransportRpcError::ErrorResp(payload) => Self {
+                code: payload.code,
+                message: payload.message.into_owned(),
+                data: payload.data.and_then(|d| serde_json::from_str(d.get()).ok()),
+            },
+            other => Self::internal(format!("upstream RPC error: {other}")),
+        }
+    }
+}
+
+/// A Firefox/Chrome Frame Companion connection (Frame's `parseFrameExtension`).
+#[derive(Debug, Clone)]
+pub struct Extension {
+    pub browser: &'static str,
+    pub id: String,
+}
+
+pub fn parse_extension(origin: Option<&str>, identity: Option<&str>) -> Option<Extension> {
+    let origin = origin?;
+    if origin == format!("chrome-extension://{CHROME_EXTENSION_ID}") {
+        return Some(Extension { browser: "chrome", id: CHROME_EXTENSION_ID.into() });
+    }
+    if let Some(id) = origin.strip_prefix("moz-extension://")
+        && identity == Some(FRAME_EXTENSION)
+    {
+        return Some(Extension { browser: "firefox", id: id.into() });
+    }
+    None
+}
+
+/// Strips the scheme, as Frame's `parseOrigin` does.
+pub fn parse_origin(origin: Option<&str>) -> String {
+    let Some(origin) = origin else { return "Unknown".into() };
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = origin.strip_prefix(scheme) {
+            return rest.into();
+        }
+    }
+    origin.into()
+}
+
+fn invalid_origin(origin: &str) -> bool {
+    !origin.chars().all(|c| c.is_ascii_alphanumeric() || "/:.[]-".contains(c))
+}
+
+/// One WebSocket connection's subscriptions and outgoing message channel.
+pub struct Conn {
+    /// subscription id -> (type, origin)
+    pub subs: Mutex<HashMap<String, (String, String)>>,
+    pub out: mpsc::UnboundedSender<String>,
+}
+
+/// Where a request came from, before per-message origin swapping.
+pub struct Source {
+    pub header_origin: Option<String>,
+    pub extension: Option<Extension>,
+    pub conn: Option<Arc<Conn>>,
+}
+
+struct Ctx {
+    origin: String,
+    chain_id: u64,
+    conn: Option<Arc<Conn>>,
+}
+
+/// Handles one JSON-RPC message. `None` means no response is sent (like Frame's `frame_summon`).
+pub async fn handle(d: &Arc<Daemon>, source: &Source, mut raw: Value) -> Option<Value> {
+    let id = raw.get("id").cloned().unwrap_or(Value::Null);
+    let valid = matches!(id, Value::Number(_) | Value::String(_))
+        && raw.get("method").is_some_and(Value::is_string)
+        && raw.get("jsonrpc").is_some_and(Value::is_string);
+    if !valid {
+        return Some(error_response(id, RpcError::new(-32600, "Invalid request")));
+    }
+    let obj = raw.as_object_mut().unwrap();
+    let method = obj["method"].as_str().unwrap().to_owned();
+    let params = match obj.remove("params") {
+        None | Some(Value::Null) => Value::Array(vec![]),
+        Some(p) => p,
+    };
+    let connecting = obj.get("__extensionConnecting").and_then(Value::as_bool).unwrap_or(false);
+    let frame_origin = obj.get("__frameOrigin").and_then(Value::as_str).map(str::to_owned);
+
+    let mut request_origin = source.header_origin.clone();
+    if let Some(ext) = &source.extension {
+        if let Err(err) = ensure_extension(d, ext).await {
+            return Some(error_response(id, err));
+        }
+        request_origin = Some(frame_origin.unwrap_or_else(|| FRAME_EXTENSION.into()));
+    }
+    let origin = parse_origin(request_origin.as_deref());
+
+    let origin_chain = d.touch_origin(&origin, connecting);
+    let chain_id = match obj.get("chainId") {
+        None | Some(Value::Null) => origin_chain,
+        Some(v) => match v.as_str().and_then(parse_hex_u64) {
+            Some(chain_id) => chain_id,
+            None => {
+                return Some(error_response(
+                    id,
+                    RpcError::new(-1, format!("Invalid chain id ({v}), chain id must be hex-prefixed string")),
+                ));
+            }
+        },
+    };
+
+    if origin == FRAME_EXTENSION {
+        match method.as_str() {
+            "frame_summon" => return None,
+            "eth_chainId" => return Some(result_response(id, json!(hex_u64(chain_id)))),
+            "net_version" => return Some(result_response(id, json!(chain_id))),
+            _ => {}
+        }
+    }
+
+    let trusted_internal = origin == FRAME_EXTENSION && method == "wallet_getEthereumChains";
+    if PROTECTED.contains(&method.as_str())
+        && !trusted_internal
+        && let Err(err) = ensure_access(d, &origin, &method, chain_id).await
+    {
+        return Some(error_response(id, err));
+    }
+
+    let ctx = Ctx { origin, chain_id, conn: source.conn.clone() };
+    let response = match dispatch(d, &ctx, &method, params).await {
+        Ok(result) => result_response(id, result),
+        Err(err) => error_response(id, err),
+    };
+    if method != "eth_chainId" && method != "net_version" {
+        tracing::debug!(origin = ctx.origin, method, "handled");
+    }
+    Some(response)
+}
+
+async fn ensure_extension(d: &Arc<Daemon>, ext: &Extension) -> Result<(), RpcError> {
+    if ext.browser == "chrome" {
+        return Ok(());
+    }
+    if d.state.lock().unwrap().known_extensions.get(&ext.id).copied() == Some(true) {
+        return Ok(());
+    }
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::Extension,
+        origin: format!("{}-extension://{}", ext.browser, ext.id),
+        method: "connect".into(),
+        account: None,
+        chain_id: d.config.default_chain,
+        summary: format!("Frame Companion ({}) wants to connect, id {}", ext.browser, ext.id),
+        details: vec![("browser".into(), ext.browser.into()), ("extension id".into(), ext.id.clone())],
+        data: json!({ "browser": ext.browser, "id": ext.id }),
+        payload: Payload::Extension { id: ext.id.clone() },
+        dedupe: Some(format!("extension:{}", ext.id)),
+    });
+    waiter.wait().await.map(|_| ()).map_err(|_| {
+        RpcError::rejected(format!(
+            "Permission denied, approve connection from Frame Companion with id {} in rahakott to continue",
+            ext.id
+        ))
+    })
+}
+
+async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u64) -> Result<(), RpcError> {
+    let denied = || RpcError::rejected(format!("Permission denied, approve {origin} in rahakott to continue"));
+    if invalid_origin(origin) {
+        return Err(denied());
+    }
+    let Some(account) = d.selected() else {
+        return Err(RpcError::rejected("No rahakott account selected; run `rahakott select <account>`"));
+    };
+    if d.state.lock().unwrap().is_permitted(account, origin) {
+        return Ok(());
+    }
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::Access,
+        origin: origin.into(),
+        method: method.into(),
+        account: Some(account),
+        chain_id,
+        summary: format!("{origin} wants to connect to {account}"),
+        details: vec![("origin".into(), origin.into()), ("account".into(), account.to_string())],
+        data: json!({ "origin": origin, "account": account }),
+        payload: Payload::Access { address: account, origin: origin.into() },
+        dedupe: Some(format!("access:{account}:{origin}")),
+    });
+    waiter.wait().await.map(|_| ()).map_err(|_| denied())
+}
+
+async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Result<Value, RpcError> {
+    let p = params.as_array().cloned().unwrap_or_default();
+    match method {
+        "web3_clientVersion" => Ok(json!(CLIENT_VERSION)),
+        "eth_chainId" => Ok(json!(hex_u64(ctx.chain_id))),
+        "net_version" => Ok(json!(ctx.chain_id.to_string())),
+        "eth_accounts" | "eth_requestAccounts" => Ok(json!(d.accounts_for(&ctx.origin))),
+        "eth_coinbase" => Ok(json!(d.accounts_for(&ctx.origin).first())),
+        "wallet_requestPermissions" | "wallet_getPermissions" => {
+            let permitted = !d.accounts_for(&ctx.origin).is_empty();
+            Ok(if permitted {
+                json!([{ "parentCapability": "eth_accounts", "invoker": ctx.origin }])
+            } else {
+                json!([])
+            })
+        }
+        "personal_sign" | "eth_sign" => sign_message(d, ctx, method, &p).await,
+        "eth_signTypedData" | "eth_signTypedData_v1" | "eth_signTypedData_v3" | "eth_signTypedData_v4" => {
+            sign_typed_data(d, ctx, method, &p).await
+        }
+        "personal_ecRecover" => {
+            let message = message_bytes(p.first())?;
+            let sig: Signature = serde_json::from_value::<Bytes>(p.get(1).cloned().unwrap_or_default())
+                .ok()
+                .and_then(|b| Signature::try_from(b.as_ref()).ok())
+                .ok_or_else(|| RpcError::invalid_params("invalid signature"))?;
+            let address = sig
+                .recover_address_from_msg(&message)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!(address))
+        }
+        "eth_sendTransaction" | "eth_signTransaction" => transaction(d, ctx, method, &p).await,
+        "wallet_switchEthereumChain" => {
+            let chain_id = param_chain_id(p.first())?;
+            if d.chain(chain_id).is_none() {
+                return Err(RpcError::unknown_chain(chain_id));
+            }
+            d.set_origin_chain(&ctx.origin, chain_id);
+            Ok(Value::Null)
+        }
+        "wallet_addEthereumChain" => add_chain(d, ctx, p.first()).await,
+        "wallet_getEthereumChains" => Ok(chains_json(d)),
+        "wallet_getAssets" => {
+            let chain = d.chain(ctx.chain_id);
+            let symbol = chain.map(|c| c.symbol).unwrap_or_else(|| "ETH".into());
+            Ok(json!({
+                "nativeCurrency": [{ "chainId": ctx.chain_id, "symbol": symbol, "decimals": 18 }],
+                "erc20": []
+            }))
+        }
+        // No token tracking yet; acknowledge like a wallet that already knows the asset.
+        "wallet_watchAsset" | "eth_watchAsset" => Ok(json!(true)),
+        "eth_subscribe" => subscribe(ctx, &p).await,
+        "eth_unsubscribe" => {
+            let Some(conn) = &ctx.conn else { return Ok(json!(false)) };
+            let id = p.first().and_then(Value::as_str).unwrap_or_default();
+            Ok(json!(conn.subs.lock().unwrap().remove(id).is_some()))
+        }
+        _ => proxy(d, ctx.chain_id, method, &params).await,
+    }
+}
+
+async fn proxy(d: &Arc<Daemon>, chain_id: u64, method: &str, params: &Value) -> Result<Value, RpcError> {
+    let provider = d.provider(chain_id)?;
+    let raw = RawValue::from_string(params.to_string()).map_err(|e| RpcError::internal(e.to_string()))?;
+    let result = provider
+        .raw_request_dyn(method.to_owned().into(), &raw)
+        .await
+        .map_err(RpcError::from_transport)?;
+    serde_json::from_str(result.get()).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+/// The account a signing request names must be the selected one, since that's what the origin
+/// was approved for.
+fn check_account(d: &Daemon, ctx: &Ctx, address: Address) -> Result<(), RpcError> {
+    if d.accounts_for(&ctx.origin).contains(&address) {
+        Ok(())
+    } else {
+        Err(RpcError::unauthorized(format!("{address} is not the selected account for {}", ctx.origin)))
+    }
+}
+
+fn as_address(v: Option<&Value>) -> Option<Address> {
+    v?.as_str()?.parse().ok()
+}
+
+async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
+    // personal_sign is [data, address] and eth_sign is [address, data]; like Frame, accept
+    // either order by looking for the account.
+    let (first, second) = (as_address(p.first()), as_address(p.get(1)));
+    let (address, data) = match (method, first, second) {
+        ("personal_sign", _, Some(a)) | ("eth_sign", None, Some(a)) => (a, p.first()),
+        (_, Some(a), _) => (a, p.get(1)),
+        _ => return Err(RpcError::invalid_params("missing account")),
+    };
+    check_account(d, ctx, address)?;
+    let message = message_bytes(data)?;
+    let text = std::str::from_utf8(&message)
+        .ok()
+        .filter(|s| s.chars().all(|c| !c.is_control() || c.is_whitespace()))
+        .map(str::to_owned);
+    let shown = text.clone().unwrap_or_else(|| message.to_string());
+    let preview: String = shown.lines().next().unwrap_or_default().chars().take(60).collect();
+    let mut details = vec![("account".into(), address.to_string())];
+    match &text {
+        Some(text) => details.push(("message".into(), text.clone())),
+        None => details.push(("message (hex)".into(), message.to_string())),
+    }
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::Sign,
+        origin: ctx.origin.clone(),
+        method: method.into(),
+        account: Some(address),
+        chain_id: ctx.chain_id,
+        summary: format!("sign message: {preview}"),
+        details,
+        data: json!({ "message": message, "text": text }),
+        payload: Payload::Sign { address, message },
+        dedupe: None,
+    });
+    waiter.wait().await
+}
+
+async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
+    let (address, data) = match (as_address(p.first()), as_address(p.get(1))) {
+        (Some(a), _) => (a, p.get(1)),
+        (None, Some(a)) => (a, p.first()),
+        _ => return Err(RpcError::invalid_params("missing account")),
+    };
+    check_account(d, ctx, address)?;
+    let data = match data {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        Some(v) => v.clone(),
+        None => return Err(RpcError::invalid_params("missing typed data")),
+    };
+    if data.is_array() {
+        return Err(RpcError::new(-32601, format!("{method} with legacy (v1) typed data is not supported")));
+    }
+    let typed: TypedData =
+        serde_json::from_value(data.clone()).map_err(|e| RpcError::invalid_params(format!("invalid typed data: {e}")))?;
+    typed.eip712_signing_hash().map_err(|e| RpcError::invalid_params(format!("invalid typed data: {e}")))?;
+
+    let domain = &typed.domain;
+    let mut details = vec![("account".into(), address.to_string())];
+    if let Some(name) = &domain.name {
+        details.push(("domain".into(), name.to_string()));
+    }
+    if let Some(version) = &domain.version {
+        details.push(("version".into(), version.to_string()));
+    }
+    if let Some(chain) = domain.chain_id {
+        details.push(("domain chain".into(), chain.to_string()));
+    }
+    if let Some(contract) = domain.verifying_contract {
+        details.push(("contract".into(), contract.to_string()));
+    }
+    details.push(("type".into(), typed.primary_type.clone()));
+    if typed.primary_type.contains("Permit") {
+        details.push(("⚠ permit".into(), "this signature authorizes token spending".into()));
+    }
+    if let Some(chain) = domain.chain_id
+        && chain != alloy::primitives::U256::from(ctx.chain_id)
+    {
+        details.push(("⚠ chain".into(), format!("domain chain {chain} differs from the active chain {}", ctx.chain_id)));
+    }
+    details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default()));
+
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::TypedData,
+        origin: ctx.origin.clone(),
+        method: method.into(),
+        account: Some(address),
+        chain_id: ctx.chain_id,
+        summary: format!(
+            "sign typed data: {} ({})",
+            typed.primary_type,
+            domain.name.as_deref().unwrap_or("unnamed domain")
+        ),
+        details,
+        data,
+        payload: Payload::TypedData { address, data: Box::new(typed) },
+        dedupe: None,
+    });
+    waiter.wait().await
+}
+
+async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
+    let mut req: TransactionRequest = serde_json::from_value(p.first().cloned().unwrap_or_default())
+        .map_err(|e| RpcError::invalid_params(format!("invalid transaction: {e}")))?;
+    let account = d.accounts_for(&ctx.origin).first().copied();
+    let from = *req.from.get_or_insert(account.unwrap_or_default());
+    check_account(d, ctx, from)?;
+    let chain_id = req.chain_id.unwrap_or(ctx.chain_id);
+    let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+    let provider = d.provider(chain_id)?;
+    let send = method == "eth_sendTransaction";
+    let prepared = tx::prepare(&provider, &d.sigs, req, chain_id, chain.symbol, send).await?;
+
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::Transaction,
+        origin: ctx.origin.clone(),
+        method: method.into(),
+        account: Some(from),
+        chain_id,
+        summary: prepared.summary(),
+        details: prepared.details(),
+        data: prepared.data(),
+        payload: Payload::Transaction(Box::new(prepared)),
+        dedupe: None,
+    });
+    waiter.wait().await
+}
+
+async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {
+    let chain_id = param_chain_id(param)?;
+    if d.chain(chain_id).is_some() {
+        d.set_origin_chain(&ctx.origin, chain_id);
+        return Ok(Value::Null);
+    }
+    let p = param.unwrap();
+    let rpc = p["rpcUrls"]
+        .as_array()
+        .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|u| u.starts_with("http")))
+        .ok_or_else(|| RpcError::invalid_params("rpcUrls must include an http(s) URL"))?;
+    let chain = ChainConfig {
+        name: p["chainName"].as_str().unwrap_or("Unnamed chain").into(),
+        rpc: rpc.into(),
+        symbol: p["nativeCurrency"]["symbol"].as_str().unwrap_or("ETH").into(),
+        explorer: p["blockExplorerUrls"].get(0).and_then(Value::as_str).map(Into::into),
+    };
+    let mut details = vec![
+        ("chain id".into(), chain_id.to_string()),
+        ("name".into(), chain.name.clone()),
+        ("rpc".into(), chain.rpc.clone()),
+        ("symbol".into(), chain.symbol.clone()),
+    ];
+    if let Some(explorer) = &chain.explorer {
+        details.push(("explorer".into(), explorer.clone()));
+    }
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::AddChain,
+        origin: ctx.origin.clone(),
+        method: "wallet_addEthereumChain".into(),
+        account: None,
+        chain_id,
+        summary: format!("add chain {} ({chain_id})", chain.name),
+        details,
+        data: json!({ "chainId": chain_id, "chain": chain }),
+        payload: Payload::AddChain { origin: ctx.origin.clone(), chain_id, chain },
+        dedupe: Some(format!("add-chain:{}:{chain_id}", ctx.origin)),
+    });
+    waiter.wait().await
+}
+
+async fn subscribe(ctx: &Ctx, p: &[Value]) -> Result<Value, RpcError> {
+    let kind = p.first().and_then(Value::as_str).unwrap_or_default();
+    let Some(conn) = &ctx.conn else {
+        return Err(RpcError::new(-32601, "subscriptions require a WebSocket connection"));
+    };
+    if !SUBSCRIPTIONS.contains(&kind) {
+        return Err(RpcError::new(-32601, format!("subscription `{kind}` is not supported")));
+    }
+    let id = format!("0x{}", uuid::Uuid::new_v4().simple());
+    conn.subs.lock().unwrap().insert(id.clone(), (kind.into(), ctx.origin.clone()));
+    Ok(json!(id))
+}
+
+/// `eth_subscription` notifications a wallet event produces for one connection.
+pub fn notifications(d: &Daemon, conn: &Conn, event: &WalletEvent) -> Vec<String> {
+    let subs = conn.subs.lock().unwrap().clone();
+    subs.into_iter()
+        .filter_map(|(id, (kind, origin))| {
+            let result = match (event, kind.as_str()) {
+                (WalletEvent::AccountsChanged, "accountsChanged") => json!(d.accounts_for(&origin)),
+                (WalletEvent::ChainChanged { origin: o }, "chainChanged") if *o == origin => {
+                    json!(hex_u64(d.origin_chain(&origin)))
+                }
+                (WalletEvent::ChainChanged { origin: o }, "networkChanged") if *o == origin => {
+                    json!(d.origin_chain(&origin).to_string())
+                }
+                (WalletEvent::ChainsChanged, "chainsChanged") => chains_json(d),
+                _ => return None,
+            };
+            Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_subscription",
+                    "params": { "subscription": id, "result": result }
+                })
+                .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Frame's `wallet_getEthereumChains` shape.
+fn chains_json(d: &Daemon) -> Value {
+    Value::Array(
+        d.chains()
+            .into_iter()
+            .map(|(id, chain)| {
+                json!({
+                    "chainId": id,
+                    "networkId": id,
+                    "name": chain.name,
+                    "connected": true,
+                    "nativeCurrency": { "name": chain.symbol, "symbol": chain.symbol, "decimals": 18 },
+                    "icon": [],
+                    "explorers": chain.explorer.iter().map(|url| json!({ "url": url })).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn message_bytes(v: Option<&Value>) -> Result<Bytes, RpcError> {
+    let s = v.and_then(Value::as_str).ok_or_else(|| RpcError::invalid_params("missing message"))?;
+    if let Some(hex) = s.strip_prefix("0x")
+        && let Ok(bytes) = const_hex::decode(hex)
+    {
+        return Ok(bytes.into());
+    }
+    Ok(Bytes::copy_from_slice(s.as_bytes()))
+}
+
+fn param_chain_id(v: Option<&Value>) -> Result<u64, RpcError> {
+    v.and_then(|v| v.get("chainId"))
+        .and_then(|c| match c {
+            Value::String(s) => parse_hex_u64(s),
+            Value::Number(n) => n.as_u64(),
+            _ => None,
+        })
+        .ok_or_else(|| RpcError::invalid_params("missing or invalid chainId"))
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.strip_prefix("0x")?, 16).ok()
+}
+
+fn hex_u64(n: u64) -> String {
+    format!("{n:#x}")
+}
+
+fn result_response(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error_response(id: Value, error: RpcError) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_match_frame() {
+        assert_eq!(parse_origin(Some("https://app.uniswap.org")), "app.uniswap.org");
+        assert_eq!(parse_origin(Some("http://localhost:3000")), "localhost:3000");
+        assert_eq!(parse_origin(None), "Unknown");
+        assert!(!invalid_origin("app.uniswap.org"));
+        assert!(invalid_origin("evil.com/<script>"));
+    }
+
+    #[test]
+    fn detects_companion_extension() {
+        let chrome = parse_extension(Some("chrome-extension://ldcoohedfbjoobcadoglnnmmfbdlmmhf"), None);
+        assert_eq!(chrome.unwrap().browser, "chrome");
+        assert!(parse_extension(Some("moz-extension://abc"), None).is_none());
+        let firefox = parse_extension(Some("moz-extension://abc"), Some("frame-extension")).unwrap();
+        assert_eq!((firefox.browser, firefox.id.as_str()), ("firefox", "abc"));
+        assert!(parse_extension(Some("chrome-extension://other"), Some("frame-extension")).is_none());
+    }
+}
