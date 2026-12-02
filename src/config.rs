@@ -76,6 +76,12 @@ pub struct Config {
     pub signature_cache: Option<PathBuf>,
     /// Disables Sourcify signature lookups; only the local cache is used.
     pub offline: bool,
+    /// Etherscan V2 key for verified ABIs; falls back to `ETHERSCAN_API_KEY`, like Foundry.
+    pub etherscan_api_key: Option<String>,
+    /// Foundry's Etherscan response cache, shared with `cast`.
+    pub etherscan_cache: Option<PathBuf>,
+    /// Explorer API URL used for every chain instead of Etherscan's (self-hosted or Blockscout-compatible explorers).
+    pub etherscan_api_url: Option<String>,
     pub chains: BTreeMap<String, ChainConfig>,
 }
 
@@ -111,6 +117,9 @@ impl Default for Config {
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),
             offline: false,
+            etherscan_api_key: None,
+            etherscan_cache: Some("~/.foundry/cache/etherscan".into()),
+            etherscan_api_url: None,
             chains,
         }
     }
@@ -150,6 +159,17 @@ impl Config {
 
     pub fn signature_cache(&self) -> Option<PathBuf> {
         self.signature_cache.as_deref().map(expand_tilde)
+    }
+
+    pub fn etherscan_api_key(&self) -> Option<String> {
+        self.etherscan_api_key
+            .clone()
+            .or_else(|| std::env::var("ETHERSCAN_API_KEY").ok())
+            .filter(|key| !key.is_empty())
+    }
+
+    pub fn etherscan_cache(&self) -> Option<PathBuf> {
+        self.etherscan_cache.as_deref().map(expand_tilde)
     }
 }
 

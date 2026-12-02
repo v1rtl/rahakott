@@ -5,7 +5,7 @@ use alloy::{
     consensus::TxEnvelope,
     eips::{BlockNumberOrTag, eip2718::Encodable2718},
     network::{EthereumWallet, NetworkTransactionBuilder},
-    primitives::{Address, Bytes, TxKind, U256, utils::format_units},
+    primitives::{Address, Bytes, Selector, TxKind, U256, utils::format_units},
     providers::{DynProvider, Provider},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
@@ -15,7 +15,11 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{decode::{DecodedCall, SignatureDb}, rpc::RpcError};
+use crate::{
+    decode::{DecodedCall, SignatureDb, decode_function},
+    etherscan::{Etherscan, VerifiedContract},
+    rpc::RpcError,
+};
 
 sol! {
     #[sol(rpc)]
@@ -148,9 +152,17 @@ impl PreparedTx {
         if !input.is_empty() {
             match &self.decoded {
                 Some(call) => {
+                    if let Some(contract) = &call.contract {
+                        rows.push(("contract".into(), format!("{contract} (verified)")));
+                    }
                     rows.push(("function".into(), call.signature.clone()));
-                    for (i, (ty, value)) in call.args.iter().enumerate() {
-                        rows.push((format!("  [{i}] {ty}"), value.clone()));
+                    for (i, arg) in call.args.iter().enumerate() {
+                        let label = if arg.name.is_empty() {
+                            format!("  [{i}] {}", arg.ty)
+                        } else {
+                            format!("  [{i}] {} ({})", arg.name, arg.ty)
+                        };
+                        rows.push((label, arg.value.clone()));
                     }
                     if !call.alternatives.is_empty() {
                         rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
@@ -193,6 +205,7 @@ impl PreparedTx {
 pub async fn prepare(
     provider: &DynProvider,
     sigs: &SignatureDb,
+    etherscan: &Etherscan,
     mut req: TransactionRequest,
     chain_id: u64,
     symbol: String,
@@ -229,11 +242,15 @@ pub async fn prepare(
     }
     fill_fees(provider, &mut req).await?;
 
+    let verified = match req.to {
+        Some(TxKind::Call(to)) => etherscan.contract(chain_id, to).await,
+        _ => None,
+    };
     let mut simulation = None;
     let estimate = match provider.estimate_gas(req.clone()).await {
         Ok(gas) => Some(gas),
         Err(err) => {
-            simulation = Some(describe_failure(sigs, &err).await);
+            simulation = Some(describe_failure(sigs, verified.as_deref(), &err).await);
             None
         }
     };
@@ -243,12 +260,22 @@ pub async fn prepare(
     if simulation.is_none()
         && let Err(err) = provider.call(req.clone()).await
     {
-        simulation = Some(describe_failure(sigs, &err).await);
+        simulation = Some(describe_failure(sigs, verified.as_deref(), &err).await);
     }
 
     let input = req.input.input().cloned().unwrap_or_default();
     let decoded = match req.to {
-        Some(TxKind::Call(_)) if input.len() >= 4 => sigs.decode_calldata(&input).await,
+        Some(TxKind::Call(_)) if input.len() >= 4 => {
+            let selector = Selector::from_slice(&input[..4]);
+            let verified_call = verified
+                .as_ref()
+                .and_then(|c| c.function(selector))
+                .and_then(|(func, name)| decode_function(func, &input, Some(name.to_owned())));
+            match verified_call {
+                Some(call) => Some(call),
+                None => sigs.decode_calldata(&input).await,
+            }
+        }
         _ => None,
     };
     let token = match (&decoded, req.to) {
@@ -319,11 +346,11 @@ async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall
     Some(TokenAmount { symbol, decimals, amount })
 }
 
-async fn describe_failure(sigs: &SignatureDb, err: &TransportError) -> String {
+async fn describe_failure(sigs: &SignatureDb, contract: Option<&VerifiedContract>, err: &TransportError) -> String {
     if let Some(payload) = err.as_error_resp()
         && let Some(data) = payload.as_revert_data()
     {
-        return sigs.decode_revert(&data).await;
+        return sigs.decode_revert(&data, contract).await;
     }
     match err.as_error_resp() {
         Some(payload) => payload.message.to_string(),

@@ -70,6 +70,7 @@ dependencies = [
  "alloy-primitives",
  "num_enum",
  "phf",
+ "serde",
 ]
 
 [[package]]
@@ -368,6 +369,7 @@ dependencies = [
  "derive_more",
  "fixed-cache",
  "foldhash",
+ "getrandom 0.4.3",
  "hashbrown 0.17.2",
  "indexmap 2.14.2",
  "itoa",
@@ -3053,6 +3055,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "foundry-block-explorers"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d909c241c48b7b23b4615cab31b9273203bc40ac2dc07b3c5d2e1a2ff353c"
+dependencies = [
+ "alloy-chains",
+ "alloy-json-abi",
+ "alloy-primitives",
+ "reqwest 0.13.5",
+ "semver 1.0.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4947,6 +4966,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "alloy",
+ "alloy-chains",
  "anyhow",
  "axum",
  "cbc",
@@ -4954,6 +4974,7 @@ dependencies = [
  "coins-bip32 0.17.2",
  "const-hex",
  "dialoguer",
+ "foundry-block-explorers",
  "futures",
  "reqwest 0.13.5",
  "scrypt 0.11.0",
@@ -5071,6 +5092,7 @@ version = "4.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
 dependencies = [
+ "getrandom 0.3.4",
  "rustversion",
 ]
 
@@ -5317,6 +5339,9 @@ name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+dependencies = [
+ "rand 0.9.5",
+]
 
 [[package]]
 name = "rustc-hex"
@@ -5644,6 +5669,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "semver-parser"

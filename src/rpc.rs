@@ -496,7 +496,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
     let provider = d.provider(chain_id)?;
     let send = method == "eth_sendTransaction";
-    let prepared = tx::prepare(&provider, &d.sigs, req, chain_id, chain.symbol, send).await?;
+    let prepared = tx::prepare(&provider, &d.sigs, &d.etherscan, req, chain_id, chain.symbol, send).await?;
 
     let waiter = d.queue.push(NewItem {
         kind: Kind::Transaction,
