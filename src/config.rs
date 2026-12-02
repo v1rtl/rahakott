@@ -72,6 +72,8 @@ pub struct Config {
     pub poll_interval_ms: u64,
     /// How often balances are re-read for `assetsChanged` while dapps are connected.
     pub assets_interval_secs: u64,
+    /// Chain whose Universal Resolver is used for ENS (its RPC must be configured).
+    pub ens_chain: u64,
     pub foundry_keystores: Vec<PathBuf>,
     pub frame_signers: Option<PathBuf>,
     /// Foundry's signature cache, shared with `cast`.
@@ -116,6 +118,7 @@ impl Default for Config {
             request_timeout_secs: 600,
             poll_interval_ms: 2000,
             assets_interval_secs: 30,
+            ens_chain: 1,
             foundry_keystores: vec!["~/.foundry/keystores".into()],
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),

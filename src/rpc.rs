@@ -257,6 +257,9 @@ async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u6
     if d.state.lock().unwrap().is_permitted(account, origin) {
         return Ok(());
     }
+    let details: Vec<(String, String)> = vec![("origin".into(), origin.into()), ("account".into(), account.to_string())];
+    let mut details = details;
+    d.ens.annotate(d, chain_id, &mut details).await;
     let waiter = d.queue.push(NewItem {
         kind: Kind::Access,
         origin: origin.into(),
@@ -264,7 +267,7 @@ async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u6
         account: Some(account),
         chain_id,
         summary: format!("{origin} wants to connect to {account}"),
-        details: vec![("origin".into(), origin.into()), ("account".into(), account.to_string())],
+        details,
         data: json!({ "origin": origin, "account": account }),
         payload: Payload::Access { address: account, origin: origin.into() },
         dedupe: Some(format!("access:{account}:{origin}")),
@@ -372,6 +375,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         Some(text) => details.push(("message".into(), text.clone())),
         None => details.push(("message (hex)".into(), message.to_string())),
     }
+    d.ens.annotate(d, ctx.chain_id, &mut details).await;
     let waiter = d.queue.push(NewItem {
         kind: Kind::Sign,
         origin: ctx.origin.clone(),
@@ -433,6 +437,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         details.push(("⚠ chain".into(), format!("domain chain {chain} differs from the active chain {}", ctx.chain_id)));
     }
     details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default()));
+    d.ens.annotate(d, ctx.chain_id, &mut details).await;
 
     let waiter = d.queue.push(NewItem {
         kind: Kind::TypedData,
@@ -494,6 +499,8 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     let provider = d.provider(chain_id)?;
     let send = method == "eth_sendTransaction";
     let prepared = tx::prepare(&provider, &d.sigs, &d.etherscan, req, chain_id, chain.symbol, send).await?;
+    let mut details = prepared.details();
+    d.ens.annotate(d, chain_id, &mut details).await;
 
     let waiter = d.queue.push(NewItem {
         kind: Kind::Transaction,
@@ -502,7 +509,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
         account: Some(from),
         chain_id,
         summary: prepared.summary(),
-        details: prepared.details(),
+        details,
         data: prepared.data(),
         payload: Payload::Transaction(Box::new(prepared)),
         dedupe: None,

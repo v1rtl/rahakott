@@ -4,6 +4,7 @@ mod config;
 mod control;
 mod daemon;
 mod decode;
+mod ens;
 mod etherscan;
 mod keyring;
 mod keystore;
@@ -66,6 +67,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Resolve an ENS name to its address, or an address to its primary name.
+    Resolve {
+        input: String,
+        /// Chain for the primary name (ENSIP-19), default mainnet.
+        #[arg(long)]
+        chain: Option<u64>,
+    },
     /// Work the approval queue.
     Queue {
         #[command(subcommand)]
@@ -104,6 +112,7 @@ async fn main() -> Result<()> {
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
         Command::Queue { command } => cli::queue(&paths, command).await,
+        Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,
         Command::Tokens { command } => cli::tokens(&paths, command).await,
         Command::Assets { account, json } => cli::assets(&paths, account.as_deref(), json).await,
     }
