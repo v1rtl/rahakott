@@ -17,6 +17,7 @@ use crate::{
     assets::{self, Token},
     config::{ChainConfig, Config, Paths},
     decode::SignatureDb,
+    ens::Ens,
     etherscan::Etherscan,
     keyring::{AccountView, Keyring, Unit},
     queue::{Payload, Queue},
@@ -87,6 +88,7 @@ pub struct Daemon {
     pub queue: Arc<Queue>,
     pub sigs: SignatureDb,
     pub etherscan: Etherscan,
+    pub ens: Ens,
     pub events: broadcast::Sender<WalletEvent>,
     /// Wakes the balance tracker early (token added, account switched).
     pub assets_refresh: tokio::sync::Notify,
@@ -100,6 +102,7 @@ impl Daemon {
         let daemon = Self {
             queue: Queue::new(Duration::from_secs(config.request_timeout_secs)),
             sigs: SignatureDb::new(config.signature_cache(), config.offline),
+            ens: Ens::default(),
             etherscan: Etherscan::new(config.etherscan_api_key(), config.etherscan_cache(), config.etherscan_api_url.clone()),
             state: Mutex::new(state),
             keyring: Mutex::default(),
@@ -513,6 +516,8 @@ impl Daemon {
         if let Some(reason) = &tx.simulation {
             warnings.push(format!("simulation failed: {reason}"));
         }
+        let mut details = tx.details();
+        self.ens.annotate(self, tx.chain_id, &mut details).await;
         let needs_password = !self.keyring.lock().unwrap().is_unlocked(from);
         let preview = json!({
             "changes": changes,
@@ -521,7 +526,7 @@ impl Daemon {
             "maxCost": tx.max_cost().map(|c| format!("{} {}", eth(c), tx.symbol)),
             "balance": tx.balance.map(|b| format!("{} {}", eth(b), tx.symbol)),
             "needsPassword": needs_password,
-            "details": tx.details(),
+            "details": details,
         });
         if params.dry_run {
             return Ok((Value::Null, preview));

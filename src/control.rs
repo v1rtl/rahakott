@@ -141,7 +141,34 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             "pending": d.queue.list().len(),
             "selected": d.selected(),
         })),
-        "accounts" => Ok(json!(d.account_views())),
+        "accounts" => {
+            let views = d.account_views();
+            let names = futures::future::join_all(views.iter().map(|v| async move {
+                match v.address {
+                    Some(address) => d.ens.name(d, address, 1).await,
+                    None => None,
+                }
+            }))
+            .await;
+            let mut out = serde_json::to_value(&views).unwrap();
+            for (view, name) in out.as_array_mut().unwrap().iter_mut().zip(names) {
+                view["ens"] = json!(name);
+            }
+            Ok(out)
+        }
+        "resolve" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Resolve {
+                input: String,
+                chain_id: Option<u64>,
+            }
+            let Resolve { input, chain_id } = param(p)?;
+            let address = d.ens.address(d, &input).await?;
+            let chain_id = chain_id.unwrap_or(1);
+            let name = d.ens.name(d, address, chain_id).await;
+            Ok(json!({ "address": address, "name": name, "chainId": chain_id }))
+        }
         "unlock" => {
             let Unlock { target, password } = param(p)?;
             Ok(json!(d.unlock(&target, password).await?))
@@ -169,10 +196,13 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
         "assets" => {
             #[derive(Deserialize)]
             struct Account {
-                account: Option<Address>,
+                account: Option<String>,
             }
             let Account { account } = param(p)?;
-            let account = account.or(d.selected()).ok_or_else(|| ControlError::new("no account selected"))?;
+            let account = match account {
+                Some(input) => d.ens.address(d, &input).await?,
+                None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
+            };
             let mut assets = assets::fetch(d, account).await;
             assets["account"] = json!(account);
             Ok(assets)

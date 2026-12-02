@@ -123,7 +123,8 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
         let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
         let lock = if a["unlocked"].as_bool().unwrap_or(false) { "unlocked" } else { "locked" };
         let index = index.map(|i| format!(" #{i}")).unwrap_or_default();
-        println!("{marker} {address:<42}  {lock:<8}  {unit}{index}  ({})", a["source"].as_str().unwrap_or_default());
+        let ens = a["ens"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
+        println!("{marker} {address:<42}  {lock:<8}  {unit}{index}  ({}){ens}", a["source"].as_str().unwrap_or_default());
     }
     for (unit, n) in hidden {
         println!("  … {n} more addresses in {unit} (use --all)");
@@ -412,6 +413,16 @@ pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Resu
                 a["symbol"].as_str().unwrap_or_default()
             );
         }
+    }
+    Ok(())
+}
+
+pub async fn resolve(paths: &Paths, input: &str, chain: Option<u64>) -> Result<()> {
+    let res = client(paths).await?.call("resolve", json!({ "input": input, "chainId": chain })).await.map_err(control)?;
+    let address = res["address"].as_str().unwrap_or_default();
+    match res["name"].as_str() {
+        Some(name) => println!("{address}  {name}"),
+        None => println!("{address}  (no primary name on chain {})", res["chainId"]),
     }
     Ok(())
 }
