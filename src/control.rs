@@ -12,7 +12,10 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+use alloy::primitives::Address;
+
 use crate::{
+    assets,
     daemon::{ApproveParams, ControlError, Daemon},
     rpc::CLIENT_VERSION,
 };
@@ -118,6 +121,12 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
         id: u64,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TokenRef {
+        chain_id: u64,
+        address: Address,
+    }
+    #[derive(Deserialize)]
     struct Reject {
         id: Option<u64>,
         #[serde(default)]
@@ -144,6 +153,29 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
         "select" => {
             let Target { target } = param(p)?;
             Ok(json!(d.select(&target)?))
+        }
+        "tokens_list" => Ok(json!(d.state.lock().unwrap().tokens)),
+        "tokens_add" => {
+            let TokenRef { chain_id, address } = param(p)?;
+            Ok(json!(d.track_token(chain_id, address).await?))
+        }
+        "tokens_remove" => {
+            let TokenRef { chain_id, address } = param(p)?;
+            if !d.remove_token(chain_id, address) {
+                return Err(ControlError::new(format!("{address} isn't tracked on chain {chain_id}")));
+            }
+            Ok(json!(true))
+        }
+        "assets" => {
+            #[derive(Deserialize)]
+            struct Account {
+                account: Option<Address>,
+            }
+            let Account { account } = param(p)?;
+            let account = account.or(d.selected()).ok_or_else(|| ControlError::new("no account selected"))?;
+            let mut assets = assets::fetch(d, account).await;
+            assets["account"] = json!(account);
+            Ok(assets)
         }
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {

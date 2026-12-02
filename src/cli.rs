@@ -352,3 +352,66 @@ mod tests {
         assert!(parse_fee("abc").is_err());
     }
 }
+
+#[derive(Subcommand)]
+pub enum TokensCommand {
+    /// List tracked tokens.
+    List,
+    /// Track a token; its name, symbol and decimals are read from the contract.
+    Add { chain_id: u64, address: alloy::primitives::Address },
+    /// Stop tracking a token.
+    Remove { chain_id: u64, address: alloy::primitives::Address },
+}
+
+pub async fn tokens(paths: &Paths, cmd: TokensCommand) -> Result<()> {
+    let mut c = client(paths).await?;
+    match cmd {
+        TokensCommand::List => {
+            let tokens = c.call("tokens_list", json!({})).await.map_err(control)?;
+            let tokens = tokens.as_object().cloned().unwrap_or_default();
+            if tokens.is_empty() {
+                println!("no tracked tokens");
+            }
+            for (chain, list) in tokens {
+                for (address, token) in list.as_object().into_iter().flatten() {
+                    println!(
+                        "chain {chain:<8} {address}  {:<8} {} ({} decimals)",
+                        token["symbol"].as_str().unwrap_or_default(),
+                        token["name"].as_str().unwrap_or_default(),
+                        token["decimals"]
+                    );
+                }
+            }
+        }
+        TokensCommand::Add { chain_id, address } => {
+            let token = c.call("tokens_add", json!({ "chainId": chain_id, "address": address })).await.map_err(control)?;
+            println!("tracking {} ({}) on chain {chain_id}", token["symbol"].as_str().unwrap_or_default(), address);
+        }
+        TokensCommand::Remove { chain_id, address } => {
+            c.call("tokens_remove", json!({ "chainId": chain_id, "address": address })).await.map_err(control)?;
+            println!("stopped tracking {address} on chain {chain_id}");
+        }
+    }
+    Ok(())
+}
+
+pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Result<()> {
+    let assets = client(paths).await?.call("assets", json!({ "account": account })).await.map_err(control)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&assets)?);
+        return Ok(());
+    }
+    println!("{}", assets["account"].as_str().unwrap_or_default());
+    for kind in ["nativeCurrency", "erc20"] {
+        for a in assets[kind].as_array().into_iter().flatten() {
+            let token = if kind == "erc20" { format!("  {}", a["address"].as_str().unwrap_or_default()) } else { String::new() };
+            println!(
+                "  chain {:<8} {:>24} {}{token}",
+                a["chainId"],
+                a["displayBalance"].as_str().unwrap_or_default(),
+                a["symbol"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}

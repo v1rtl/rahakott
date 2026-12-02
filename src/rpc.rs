@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    assets,
     config::ChainConfig,
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
@@ -314,15 +315,11 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
         "wallet_addEthereumChain" => add_chain(d, ctx, p.first()).await,
         "wallet_getEthereumChains" => Ok(chains_json(d)),
         "wallet_getAssets" => {
-            let chain = d.chain(ctx.chain_id);
-            let symbol = chain.map(|c| c.symbol).unwrap_or_else(|| "ETH".into());
-            Ok(json!({
-                "nativeCurrency": [{ "chainId": ctx.chain_id, "symbol": symbol, "decimals": 18 }],
-                "erc20": []
-            }))
+            let account = d.accounts_for(&ctx.origin).first().copied();
+            let account = account.ok_or_else(|| RpcError::unauthorized("no account selected"))?;
+            Ok(assets::fetch(d, account).await)
         }
-        // No token tracking yet; acknowledge like a wallet that already knows the asset.
-        "wallet_watchAsset" | "eth_watchAsset" => Ok(json!(true)),
+        "wallet_watchAsset" | "eth_watchAsset" => watch_asset(d, ctx, &params).await,
         "eth_subscribe" => subscribe(d, ctx, p).await,
         "eth_unsubscribe" => {
             let Some(conn) = &ctx.conn else { return Ok(json!(false)) };
@@ -555,6 +552,63 @@ async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<
     waiter.wait().await
 }
 
+/// EIP-747. Params are `{ type, options }`, or that object wrapped in an array.
+async fn watch_asset(d: &Arc<Daemon>, ctx: &Ctx, params: &Value) -> Result<Value, RpcError> {
+    let p = match params {
+        Value::Array(items) => items.first().cloned().unwrap_or_default(),
+        other => other.clone(),
+    };
+    if !p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("erc20")) {
+        return Err(RpcError::invalid_params("only ERC-20 tokens are supported"));
+    }
+    let options = &p["options"];
+    let address: Address = options["address"]
+        .as_str()
+        .and_then(|a| a.parse().ok())
+        .ok_or_else(|| RpcError::invalid_params("tokens must define an address"))?;
+    let chain_id = ctx.chain_id;
+    if d.state.lock().unwrap().tokens.get(&chain_id).is_some_and(|t| t.contains_key(&address)) {
+        return Ok(json!(true));
+    }
+    let claimed_symbol = options["symbol"].as_str().unwrap_or_default().to_owned();
+    let claimed_decimals = options["decimals"].as_u64().or_else(|| options["decimals"].as_str()?.parse().ok());
+    let onchain = assets::metadata(&d.provider(chain_id)?, address).await;
+
+    let mut details = vec![
+        ("token".to_owned(), address.to_string()),
+        ("chain".into(), chain_id.to_string()),
+        ("claimed".into(), format!("{claimed_symbol}, {} decimals", claimed_decimals.map(|d| d.to_string()).unwrap_or("?".into()))),
+    ];
+    let token = match &onchain {
+        Some(token) => {
+            details.push(("on-chain".into(), format!("{} ({}), {} decimals", token.symbol, token.name, token.decimals)));
+            if !token.symbol.eq_ignore_ascii_case(&claimed_symbol) || claimed_decimals.is_some_and(|d| d != token.decimals as u64) {
+                details.push(("⚠ mismatch".into(), "the dapp's description doesn't match the contract; the on-chain values are used".into()));
+            }
+            crate::assets::Token {
+                logo_uri: options["image"].as_str().unwrap_or_default().to_owned(),
+                ..token.clone()
+            }
+        }
+        None => {
+            return Err(RpcError::invalid_params(format!("{address} on chain {chain_id} doesn't respond like an ERC-20 token")));
+        }
+    };
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::AddToken,
+        origin: ctx.origin.clone(),
+        method: "wallet_watchAsset".into(),
+        account: d.selected(),
+        chain_id,
+        summary: format!("track token {} ({address})", token.symbol),
+        details,
+        data: json!({ "address": address, "token": token, "claimed": options }),
+        payload: Payload::AddToken { chain_id, address, token },
+        dedupe: Some(format!("add-token:{chain_id}:{address}")),
+    });
+    waiter.wait().await
+}
+
 async fn subscribe(d: &Arc<Daemon>, ctx: &Ctx, p: Vec<Value>) -> Result<Value, RpcError> {
     let kind = p.first().and_then(Value::as_str).unwrap_or_default().to_owned();
     let Some(conn) = &ctx.conn else {
@@ -584,6 +638,14 @@ pub fn notifications(d: &Daemon, conn: &Conn, event: &WalletEvent) -> Vec<String
                     json!(d.origin_chain(&origin).to_string())
                 }
                 (WalletEvent::ChainsChanged, "chainsChanged") => chains_json(d),
+                (WalletEvent::AssetsChanged { account, assets }, "assetsChanged") => {
+                    if !d.state.lock().unwrap().is_permitted(*account, &origin) {
+                        return None;
+                    }
+                    let mut result = assets.clone();
+                    result["account"] = json!(account);
+                    result
+                }
                 _ => return None,
             };
             Some(

@@ -70,6 +70,8 @@ pub struct Config {
     pub request_timeout_secs: u64,
     /// How often polled subscriptions check the chain.
     pub poll_interval_ms: u64,
+    /// How often balances are re-read for `assetsChanged` while dapps are connected.
+    pub assets_interval_secs: u64,
     pub foundry_keystores: Vec<PathBuf>,
     pub frame_signers: Option<PathBuf>,
     /// Foundry's signature cache, shared with `cast`.
@@ -113,6 +115,7 @@ impl Default for Config {
             default_chain: 1,
             request_timeout_secs: 600,
             poll_interval_ms: 2000,
+            assets_interval_secs: 30,
             foundry_keystores: vec!["~/.foundry/keystores".into()],
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),

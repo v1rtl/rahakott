@@ -8,7 +8,7 @@ use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::ChainConfig;
+use crate::{assets::Token, config::ChainConfig};
 
 /// Everything the daemon remembers between runs. Holds no secrets.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -24,6 +24,8 @@ pub struct State {
     pub foundry_addresses: BTreeMap<PathBuf, Address>,
     /// Chains added through `wallet_addEthereumChain`.
     pub custom_chains: BTreeMap<u64, ChainConfig>,
+    /// Tracked ERC-20 tokens: chain -> token address -> metadata.
+    pub tokens: BTreeMap<u64, BTreeMap<Address, Token>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

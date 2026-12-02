@@ -1,3 +1,4 @@
+mod assets;
 mod cli;
 mod config;
 mod control;
@@ -54,6 +55,17 @@ enum Command {
     Lock { target: Option<String> },
     /// Select the account dapps see.
     Select { target: String },
+    /// Manage tracked ERC-20 tokens.
+    Tokens {
+        #[command(subcommand)]
+        command: cli::TokensCommand,
+    },
+    /// Show balances of the selected account (or another) on every chain.
+    Assets {
+        account: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Work the approval queue.
     Queue {
         #[command(subcommand)]
@@ -77,6 +89,7 @@ async fn main() -> Result<()> {
             let d = daemon::Daemon::new(config, paths)?;
             let accounts = d.account_views();
             tracing::info!("{} accounts found", accounts.len());
+            tokio::spawn(assets::track(d.clone()));
             tokio::select! {
                 res = server::serve(d.clone()) => res?,
                 res = control::serve(d.clone()) => res?,
@@ -91,5 +104,7 @@ async fn main() -> Result<()> {
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
         Command::Queue { command } => cli::queue(&paths, command).await,
+        Command::Tokens { command } => cli::tokens(&paths, command).await,
+        Command::Assets { account, json } => cli::assets(&paths, account.as_deref(), json).await,
     }
 }

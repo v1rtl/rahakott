@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::{config::ChainConfig, rpc::RpcError, tx::PreparedTx};
+use crate::{assets::Token, config::ChainConfig, rpc::RpcError, tx::PreparedTx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -28,6 +28,7 @@ pub enum Kind {
     TypedData,
     Access,
     AddChain,
+    AddToken,
     Extension,
 }
 
@@ -42,6 +43,7 @@ pub enum Payload {
     Access { address: Address, origin: String },
     AddChain { origin: String, chain_id: u64, chain: ChainConfig },
     Extension { id: String },
+    AddToken { chain_id: u64, address: Address, token: Token },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

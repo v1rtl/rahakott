@@ -9,25 +9,17 @@ use alloy::{
     providers::{DynProvider, Provider},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
-    sol,
     transports::TransportError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    assets::IERC20,
     decode::{DecodedCall, SignatureDb, decode_function},
     etherscan::{Etherscan, VerifiedContract},
     rpc::RpcError,
 };
-
-sol! {
-    #[sol(rpc)]
-    interface IERC20Metadata {
-        function symbol() external view returns (string);
-        function decimals() external view returns (uint8);
-    }
-}
 
 /// Blob gas per blob (EIP-4844).
 const GAS_PER_BLOB: u64 = 131_072;
@@ -335,7 +327,7 @@ async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall
     }?
     .as_uint()?
     .0;
-    let erc20 = IERC20Metadata::new(token, provider);
+    let erc20 = IERC20::new(token, provider);
     let decimals = erc20.decimals().call().await.ok()?;
     let symbol = erc20.symbol().call().await.unwrap_or_else(|_| "tokens".into());
     let amount = if amount == U256::MAX {
