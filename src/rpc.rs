@@ -20,6 +20,7 @@ use crate::{
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
     subscriptions, tx,
+    typed_v1::LegacyTypedData,
 };
 
 pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
@@ -402,7 +403,10 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         None => return Err(RpcError::invalid_params("missing typed data")),
     };
     if data.is_array() {
-        return Err(RpcError::new(-32601, format!("{method} with legacy (v1) typed data is not supported")));
+        return sign_typed_data_v1(d, ctx, method, address, &data).await;
+    }
+    if method == "eth_signTypedData_v1" {
+        return Err(RpcError::invalid_params("eth_signTypedData_v1 expects an array of {type, name, value}"));
     }
     let typed: TypedData =
         serde_json::from_value(data.clone()).map_err(|e| RpcError::invalid_params(format!("invalid typed data: {e}")))?;
@@ -447,6 +451,36 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         details,
         data,
         payload: Payload::TypedData { address, data: Box::new(typed) },
+        dedupe: None,
+    });
+    waiter.wait().await
+}
+
+async fn sign_typed_data_v1(
+    d: &Arc<Daemon>,
+    ctx: &Ctx,
+    method: &str,
+    address: Address,
+    data: &Value,
+) -> Result<Value, RpcError> {
+    if method == "eth_signTypedData_v3" || method == "eth_signTypedData_v4" {
+        return Err(RpcError::invalid_params(format!("{method} expects an EIP-712 object, not legacy typed data")));
+    }
+    let typed = LegacyTypedData::parse(data).map_err(RpcError::invalid_params)?;
+    let hash = typed.hash();
+    let mut details = vec![("account".to_owned(), address.to_string()), ("format".into(), "legacy typed data (v1)".into())];
+    details.extend(typed.rows());
+    details.push(("hash".into(), hash.to_string()));
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::TypedData,
+        origin: ctx.origin.clone(),
+        method: method.into(),
+        account: Some(address),
+        chain_id: ctx.chain_id,
+        summary: format!("sign legacy typed data: {}", typed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")),
+        details,
+        data: data.clone(),
+        payload: Payload::TypedDataV1 { address, hash },
         dedupe: None,
     });
     waiter.wait().await
