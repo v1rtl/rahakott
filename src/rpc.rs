@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    assets,
+    assets, batch,
     config::ChainConfig,
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
@@ -46,6 +46,7 @@ const PROTECTED: &[&str] = &[
     "wallet_getAssets",
     "wallet_watchAsset",
     "wallet_requestPermissions",
+    "wallet_sendCalls",
 ];
 
 const SUBSCRIPTIONS: &[&str] =
@@ -323,6 +324,31 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
             Ok(assets::fetch(d, account).await)
         }
         "wallet_watchAsset" | "eth_watchAsset" => watch_asset(d, ctx, &params).await,
+        "wallet_sendCalls" => send_calls(d, ctx, p.first()).await,
+        "wallet_getCallsStatus" => {
+            let id = p.first().and_then(Value::as_str).ok_or_else(|| RpcError::invalid_params("missing bundle id"))?;
+            batch::status(d, &ctx.origin, id).await
+        }
+        "wallet_showCallsStatus" => {
+            let id = p.first().and_then(Value::as_str).ok_or_else(|| RpcError::invalid_params("missing bundle id"))?;
+            batch::status(d, &ctx.origin, id).await?;
+            Ok(Value::Null)
+        }
+        "wallet_getCapabilities" => {
+            let account = as_address(p.first()).ok_or_else(|| RpcError::invalid_params("missing account"))?;
+            if !d.accounts_for(&ctx.origin).contains(&account) {
+                return Err(RpcError::unauthorized(format!("{account} is not connected to {}", ctx.origin)));
+            }
+            let chains = match p.get(1).and_then(Value::as_array) {
+                Some(ids) => Some(
+                    ids.iter()
+                        .map(|c| c.as_str().and_then(parse_hex_u64).ok_or_else(|| RpcError::invalid_params("chain ids must be hex strings")))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                None => None,
+            };
+            Ok(batch::capabilities(d, account, chains).await)
+        }
         "eth_subscribe" => subscribe(d, ctx, p).await,
         "eth_unsubscribe" => {
             let Some(conn) = &ctx.conn else { return Ok(json!(false)) };
@@ -495,10 +521,8 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     let from = *req.from.get_or_insert(account.unwrap_or_default());
     check_account(d, ctx, from)?;
     let chain_id = req.chain_id.unwrap_or(ctx.chain_id);
-    let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
-    let provider = d.provider(chain_id)?;
     let send = method == "eth_sendTransaction";
-    let prepared = tx::prepare(&provider, &d.sigs, &d.etherscan, req, chain_id, chain.symbol, send).await?;
+    let prepared = tx::prepare(d, req, chain_id, send, Default::default()).await?;
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
 
@@ -515,6 +539,31 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
         dedupe: None,
     });
     waiter.wait().await
+}
+
+async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {
+    let param = param.ok_or_else(|| RpcError::invalid_params("missing params"))?;
+    let account = d.accounts_for(&ctx.origin).first().copied();
+    let prepared = batch::prepare(d, &ctx.origin, account, param).await?;
+    let upgrade = matches!(prepared.mode, batch::Mode::Atomic { upgrade: true, .. });
+    let mut details = prepared.details();
+    d.ens.annotate(d, prepared.chain_id, &mut details).await;
+    let waiter = d.queue.push(NewItem {
+        kind: Kind::Calls,
+        origin: ctx.origin.clone(),
+        method: "wallet_sendCalls".into(),
+        account: Some(prepared.from),
+        chain_id: prepared.chain_id,
+        summary: prepared.summary(),
+        details,
+        data: prepared.data(),
+        payload: Payload::Calls(Box::new(prepared)),
+        dedupe: None,
+    });
+    match waiter.wait().await {
+        Err(e) if upgrade && e.code == 4001 => Err(RpcError::new(5750, "the account upgrade needed for an atomic batch was rejected")),
+        other => other,
+    }
 }
 
 async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {

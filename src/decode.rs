@@ -132,6 +132,11 @@ impl SignatureDb {
             Some(sig) => vec![sig],
             None => self.lookup(Kind::Error, selector).await,
         };
+        if selector.0 == [0x4e, 0x48, 0x7b, 0x71]
+            && let Some(code) = data.get(4..36).map(U256::from_be_slice)
+        {
+            return format!("Panic({code:#x}: {})", panic_reason(code));
+        }
         match decode_with(&candidates, data) {
             Some(call) => format!(
                 "{}({})",
@@ -259,6 +264,23 @@ pub fn format_value(value: &DynSolValue) -> String {
             format!("({})", items.iter().map(format_value).collect::<Vec<_>>().join(", "))
         }
         _ => format!("{value:?}"),
+    }
+}
+
+/// Solidity's panic codes, worded like `cast`.
+fn panic_reason(code: U256) -> &'static str {
+    match code.to::<u64>() {
+        0x00 => "generic compiler panic",
+        0x01 => "assertion failed",
+        0x11 => "arithmetic underflow or overflow",
+        0x12 => "division or modulo by zero",
+        0x21 => "invalid enum value",
+        0x22 => "invalid storage byte array encoding",
+        0x31 => "pop on empty array",
+        0x32 => "array index out of bounds",
+        0x41 => "out of memory",
+        0x51 => "call to an uninitialized function",
+        _ => "unknown panic code",
     }
 }
 

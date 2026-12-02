@@ -74,6 +74,9 @@ pub struct Config {
     pub assets_interval_secs: u64,
     /// Chain whose Universal Resolver is used for ENS (its RPC must be configured).
     pub ens_chain: u64,
+    /// Trusted ERC-7821 executors. Accounts delegated (EIP-7702) to one execute `wallet_sendCalls`
+    /// batches atomically, and plain EOAs may be upgraded to the first when a dapp requires it.
+    pub batch_executors: Vec<alloy::primitives::Address>,
     pub foundry_keystores: Vec<PathBuf>,
     pub frame_signers: Option<PathBuf>,
     /// Foundry's signature cache, shared with `cast`.
@@ -119,6 +122,7 @@ impl Default for Config {
             poll_interval_ms: 2000,
             assets_interval_secs: 30,
             ens_chain: 1,
+            batch_executors: vec![],
             foundry_keystores: vec!["~/.foundry/keystores".into()],
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),

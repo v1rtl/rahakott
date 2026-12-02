@@ -1,4 +1,5 @@
 mod assets;
+mod batch;
 mod cli;
 mod config;
 mod control;
