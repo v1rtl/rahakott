@@ -14,6 +14,7 @@ use serde_json::{Value, json, value::RawValue};
 use tokio::sync::broadcast;
 
 use crate::{
+    assets::{self, Token},
     config::{ChainConfig, Config, Paths},
     decode::SignatureDb,
     etherscan::Etherscan,
@@ -31,6 +32,7 @@ pub enum WalletEvent {
     AccountsChanged,
     ChainChanged { origin: String },
     ChainsChanged,
+    AssetsChanged { account: Address, assets: Value },
 }
 
 /// Error returned over the control socket.
@@ -86,6 +88,8 @@ pub struct Daemon {
     pub sigs: SignatureDb,
     pub etherscan: Etherscan,
     pub events: broadcast::Sender<WalletEvent>,
+    /// Wakes the balance tracker early (token added, account switched).
+    pub assets_refresh: tokio::sync::Notify,
     providers: Mutex<HashMap<u64, DynProvider>>,
     ws_providers: tokio::sync::Mutex<HashMap<u64, DynProvider>>,
 }
@@ -100,6 +104,7 @@ impl Daemon {
             state: Mutex::new(state),
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,
+            assets_refresh: Default::default(),
             providers: Mutex::default(),
             ws_providers: Default::default(),
             config,
@@ -294,6 +299,7 @@ impl Daemon {
         self.state.lock().unwrap().selected = Some(address);
         self.save_state();
         self.emit(WalletEvent::AccountsChanged);
+        self.assets_refresh.notify_one();
         Ok(address)
     }
 
@@ -317,6 +323,38 @@ impl Daemon {
             .into_iter()
             .find(|s| s.address() == address)
             .ok_or_else(|| ControlError::new(format!("keystore doesn't hold {address}")))
+    }
+
+    // ---- tokens ----
+
+    pub fn add_token(&self, chain_id: u64, address: Address, token: Token) {
+        self.state.lock().unwrap().tokens.entry(chain_id).or_default().insert(address, token);
+        self.save_state();
+        self.assets_refresh.notify_one();
+    }
+
+    pub fn remove_token(&self, chain_id: u64, address: Address) -> bool {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let removed = state.tokens.get_mut(&chain_id).is_some_and(|t| t.remove(&address).is_some());
+            state.tokens.retain(|_, tokens| !tokens.is_empty());
+            removed
+        };
+        if removed {
+            self.save_state();
+            self.assets_refresh.notify_one();
+        }
+        removed
+    }
+
+    /// Reads the token's metadata on-chain and starts tracking it.
+    pub async fn track_token(&self, chain_id: u64, address: Address) -> Result<Token, ControlError> {
+        let provider = self.provider(chain_id)?;
+        let token = assets::metadata(&provider, address)
+            .await
+            .ok_or_else(|| ControlError::new(format!("{address} on chain {chain_id} doesn't look like an ERC-20")))?;
+        self.add_token(chain_id, address, token.clone());
+        Ok(token)
     }
 
     // ---- queue ----
@@ -414,6 +452,13 @@ impl Daemon {
                 self.emit(WalletEvent::ChainsChanged);
                 self.set_origin_chain(&origin, chain_id);
                 Ok((Value::Null, json!({ "added": chain_id })))
+            }
+            Payload::AddToken { chain_id, address, token } => {
+                if params.dry_run {
+                    return Ok((Value::Null, json!({ "needsPassword": false })));
+                }
+                self.add_token(chain_id, address, token);
+                Ok((json!(true), json!({ "token": address, "chainId": chain_id })))
             }
             Payload::Extension { id } => {
                 if params.dry_run {
