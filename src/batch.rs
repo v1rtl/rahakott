@@ -231,9 +231,9 @@ async fn decode(d: &Daemon, chain_id: u64, to: Address, data: &[u8]) -> Option<D
         return None;
     }
     let selector = alloy::primitives::Selector::from_slice(&data[..4]);
-    if let Some(contract) = d.etherscan.contract(chain_id, to).await
-        && let Some((func, name)) = contract.function(selector)
-        && let Some(call) = crate::decode::decode_function(func, data, Some(name.to_owned()))
+    if let Some(contract) = d.verified.contract(chain_id, to).await
+        && let Some((func, label)) = contract.function(selector)
+        && let Some(call) = crate::decode::decode_function(func, data, Some(label))
     {
         return Some(call);
     }

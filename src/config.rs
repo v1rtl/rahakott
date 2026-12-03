@@ -81,8 +81,13 @@ pub struct Config {
     pub frame_signers: Option<PathBuf>,
     /// Foundry's signature cache, shared with `cast`.
     pub signature_cache: Option<PathBuf>,
-    /// Disables Sourcify signature lookups; only the local cache is used.
+    /// Disables network lookups for decoding (signature database, Sourcify, Etherscan); only the
+    /// local signature cache is used.
     pub offline: bool,
+    /// Look up verified ABIs on Sourcify (free, no key). Etherscan is only asked when Sourcify
+    /// doesn't have the contract.
+    pub sourcify: bool,
+    pub sourcify_url: String,
     /// Etherscan V2 key for verified ABIs; falls back to `ETHERSCAN_API_KEY`, like Foundry.
     pub etherscan_api_key: Option<String>,
     /// Foundry's Etherscan response cache, shared with `cast`.
@@ -127,6 +132,8 @@ impl Default for Config {
             frame_signers: None,
             signature_cache: Some("~/.foundry/cache/signatures".into()),
             offline: false,
+            sourcify: true,
+            sourcify_url: "https://sourcify.dev/server".into(),
             etherscan_api_key: None,
             etherscan_cache: Some("~/.foundry/cache/etherscan".into()),
             etherscan_api_url: None,
