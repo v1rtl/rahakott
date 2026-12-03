@@ -75,10 +75,10 @@ enum Command {
         #[arg(long)]
         chain: Option<u64>,
     },
-    /// Work the approval queue.
+    /// Work the approval queue. Without a command, the same as `queue list`.
     Queue {
         #[command(subcommand)]
-        command: cli::QueueCommand,
+        command: Option<cli::QueueCommand>,
     },
 }
 
@@ -112,7 +112,9 @@ async fn main() -> Result<()> {
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
-        Command::Queue { command } => cli::queue(&paths, command).await,
+        Command::Queue { command } => {
+            cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false })).await
+        }
         Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,
         Command::Tokens { command } => cli::tokens(&paths, command).await,
         Command::Assets { account, json } => cli::assets(&paths, account.as_deref(), json).await,
