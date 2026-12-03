@@ -17,14 +17,14 @@ use crate::{
 
 #[derive(Subcommand)]
 pub enum QueueCommand {
-    /// List pending requests.
+    /// List pending requests. In a terminal, pick one to show, approve or reject.
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Show a request in full, with its decoded calldata or message.
+    /// Show a request in full, with its decoded calldata or message. Without an id, pick one.
     Show {
-        id: u64,
+        id: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -61,6 +61,20 @@ pub struct ApproveArgs {
     /// Don't ask for confirmation.
     #[arg(short, long)]
     yes: bool,
+}
+
+impl ApproveArgs {
+    fn for_id(id: u64) -> Self {
+        Self {
+            id: Some(id),
+            max_fee: None,
+            priority_fee: None,
+            gas_price: None,
+            gas_limit: None,
+            blob_fee: None,
+            yes: false,
+        }
+    }
 }
 
 /// Parses `30gwei`, `0.5gwei`, `1ether`, `100wei`, or a bare number of gwei, into wei.
@@ -175,12 +189,22 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
             let items: Vec<Item> = serde_json::from_value(items)?;
             if items.is_empty() {
                 println!("queue is empty");
-            }
-            for item in &items {
-                print_header(item);
+            } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                browse(&mut c, items).await?;
+            } else {
+                for item in &items {
+                    print_header(item);
+                }
             }
         }
         QueueCommand::Show { id, json: as_json } => {
+            let id = match id {
+                Some(id) => id,
+                None => match pick(&list(&mut c).await?, "Show which request?")? {
+                    Some(id) => id,
+                    None => return Ok(()),
+                },
+            };
             let item = c.call("queue_show", json!({ "id": id })).await.map_err(control)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
@@ -188,7 +212,7 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
             }
             print_item(&serde_json::from_value(item)?);
         }
-        QueueCommand::Approve(args) => approve(&mut c, args).await?,
+        QueueCommand::Approve(args) => approve(&mut c, args, false).await?,
         QueueCommand::Reject { id, all } => {
             if id.is_none() && !all {
                 bail!("pass a request id or --all");
@@ -220,21 +244,68 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
     Ok(())
 }
 
-async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
+async fn list(c: &mut Client) -> Result<Vec<Item>> {
+    Ok(serde_json::from_value(c.call("queue_list", json!({})).await.map_err(control)?)?)
+}
+
+/// Lets the user pick a request; `None` if they pressed Esc or q.
+fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
+    if items.is_empty() {
+        bail!("queue is empty");
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("pass a request id when stdin isn't a terminal");
+    }
+    let labels: Vec<String> = items.iter().map(|i| format!("#{} {} — {}", i.id, i.origin, i.summary)).collect();
+    let pick = dialoguer::Select::new().with_prompt(prompt).items(&labels).default(0).interact_opt()?;
+    Ok(pick.map(|i| items[i].id))
+}
+
+/// Pick a request, see it in full, then approve, reject or go back, until the queue is empty or
+/// the user quits.
+async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
+    loop {
+        let Some(id) = pick(&items, "Open which request? (esc to quit)")? else { return Ok(()) };
+        let outcome = async {
+            let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
+            print_item(&item);
+            println!();
+            let action = dialoguer::Select::new()
+                .with_prompt(format!("#{id}"))
+                .items(["approve", "reject", "back"])
+                .default(0)
+                .interact_opt()?;
+            match action {
+                Some(0) => approve(c, ApproveArgs::for_id(id), true).await,
+                Some(1) => {
+                    c.call("queue_reject", json!({ "id": id })).await.map_err(control)?;
+                    println!("rejected #{id}");
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        .await;
+        if let Err(err) = outcome {
+            eprintln!("error: {err:#}");
+        }
+        items = list(c).await?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        println!();
+    }
+}
+
+/// `browsed`: the request was already shown and the user chose to approve it, so only a
+/// transaction's final form (with fees and warnings) is shown and confirmed again.
+async fn approve(c: &mut Client, args: ApproveArgs, browsed: bool) -> Result<()> {
     let id = match args.id {
         Some(id) => id,
-        None => {
-            let items: Vec<Item> = serde_json::from_value(c.call("queue_list", json!({})).await.map_err(control)?)?;
-            if items.is_empty() {
-                bail!("queue is empty");
-            }
-            if !std::io::stdin().is_terminal() {
-                bail!("pass a request id when stdin isn't a terminal");
-            }
-            let labels: Vec<String> = items.iter().map(|i| format!("#{} {} — {}", i.id, i.origin, i.summary)).collect();
-            let pick = dialoguer::Select::new().with_prompt("Approve which request?").items(&labels).default(0).interact()?;
-            items[pick].id
-        }
+        None => match pick(&list(c).await?, "Approve which request?")? {
+            Some(id) => id,
+            None => return Ok(()),
+        },
     };
     let overrides = FeeOverrides {
         max_fee: args.max_fee,
@@ -250,7 +321,8 @@ async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
         .await
         .map_err(control)?;
 
-    if preview.get("details").is_some() {
+    let is_tx = preview.get("details").is_some();
+    if is_tx {
         // Transactions: show the final transaction, with edits applied.
         let mut shown = item.clone();
         shown.details = serde_json::from_value(preview["details"].clone())?;
@@ -265,11 +337,11 @@ async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
         for warning in preview["warnings"].as_array().into_iter().flatten() {
             println!("⚠ {}", warning.as_str().unwrap_or_default());
         }
-    } else {
+    } else if !browsed {
         print_item(&item);
     }
 
-    if !args.yes {
+    if !args.yes && (is_tx || !browsed) {
         if !std::io::stdin().is_terminal() {
             bail!("pass -y to approve without a terminal");
         }
