@@ -227,8 +227,8 @@ async fn ensure_extension(d: &Arc<Daemon>, ext: &Extension) -> Result<(), RpcErr
         method: "connect".into(),
         account: None,
         chain_id: d.config.default_chain,
-        summary: format!("Frame Companion ({}) wants to connect, id {}", ext.browser, ext.id),
-        details: vec![("browser".into(), ext.browser.into()), ("extension id".into(), ext.id.clone())],
+        summary: format!("connect Frame Companion ({})", ext.browser),
+        details: vec![],
         data: json!({ "browser": ext.browser, "id": ext.id }),
         payload: Payload::Extension { id: ext.id.clone() },
         dedupe: Some(format!("extension:{}", ext.id)),
@@ -252,17 +252,19 @@ async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u6
     if d.state.lock().unwrap().is_permitted(account, origin) {
         return Ok(());
     }
-    let details: Vec<(String, String)> = vec![("origin".into(), origin.into()), ("account".into(), account.to_string())];
-    let mut details = details;
-    d.ens.annotate(d, chain_id, &mut details).await;
+    // The header already shows the origin and the account's address.
+    let summary = match d.ens.name(d, account, chain_id).await {
+        Some(name) => format!("connect to {name}"),
+        None => "connect".into(),
+    };
     let waiter = d.queue.push(NewItem {
         kind: Kind::Access,
         origin: origin.into(),
         method: method.into(),
         account: Some(account),
         chain_id,
-        summary: format!("{origin} wants to connect to {account}"),
-        details,
+        summary,
+        details: vec![],
         data: json!({ "origin": origin, "account": account }),
         payload: Payload::Access { address: account, origin: origin.into() },
         dedupe: Some(format!("access:{account}:{origin}")),

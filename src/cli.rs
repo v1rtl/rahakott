@@ -401,7 +401,9 @@ fn print_header(item: &Item) {
 
 fn print_item(item: &Item) {
     print_header(item);
-    println!();
+    if !item.details.is_empty() {
+        println!();
+    }
     let width = item.details.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     for (label, value) in &item.details {
         let mut lines = value.lines();
