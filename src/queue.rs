@@ -1,5 +1,6 @@
 //! Requests waiting for approval. The RPC call that created an item stays open until the item is
-//! approved, rejected or expires. If the caller goes away first, the item is dropped.
+//! approved, rejected or expires. If the caller goes away first, the item is dropped, except for
+//! Frame Companion connect requests.
 
 use std::{
     collections::BTreeMap,
@@ -123,6 +124,7 @@ impl Queue {
 
     /// Adds an item, or joins a pending one with the same dedupe key.
     pub fn push(self: &Arc<Self>, new: NewItem) -> Waiter {
+        self.prune_expired();
         if let Some(key) = &new.dedupe
             && let Some(waiter) = self.find_dedupe(key)
         {
@@ -154,6 +156,7 @@ impl Queue {
     }
 
     pub fn list(&self) -> Vec<Item> {
+        self.prune_expired();
         self.entries.lock().unwrap().values().map(|e| e.item.clone()).collect()
     }
 
@@ -205,11 +208,24 @@ impl Queue {
         self.entries.lock().unwrap().keys().copied().collect()
     }
 
+    /// Expires items nobody is waiting on any more (see `outlives_caller`).
+    fn prune_expired(&self) {
+        let now = now_secs();
+        let expired: Vec<u64> = {
+            let entries = self.entries.lock().unwrap();
+            entries.iter().filter(|(_, e)| !e.busy && e.item.expires_at <= now).map(|(id, _)| *id).collect()
+        };
+        for id in expired {
+            self.resolve(id, Err(RpcError::rejected("Request expired")), "expired");
+        }
+    }
+
     fn abandon(&self, id: u64) {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get(&id)
             && entry.outcome.receiver_count() == 0
             && !entry.busy
+            && !(outlives_caller(entry.item.kind) && entry.item.expires_at > now_secs())
         {
             entries.remove(&id);
             drop(entries);
@@ -256,6 +272,54 @@ impl Drop for Waiter {
     }
 }
 
+/// Firefox unloads the Frame Companion's background page when idle, closing its socket long
+/// before anyone can approve it from the CLI. Its connect request stays queued until it expires;
+/// the next connection joins it through the dedupe key.
+fn outlives_caller(kind: Kind) -> bool {
+    kind == Kind::Extension
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: Kind, dedupe: &str) -> NewItem {
+        NewItem {
+            kind,
+            origin: "example.com".into(),
+            method: "connect".into(),
+            account: None,
+            chain_id: 1,
+            summary: String::new(),
+            details: vec![],
+            data: Value::Null,
+            payload: Payload::Extension { id: "x".into() },
+            dedupe: Some(dedupe.into()),
+        }
+    }
+
+    #[test]
+    fn dropped_caller_removes_item() {
+        let queue = Queue::new(Duration::from_secs(60));
+        drop(queue.push(item(Kind::Access, "a")));
+        assert!(queue.list().is_empty());
+    }
+
+    #[test]
+    fn extension_request_outlives_caller_until_expiry() {
+        let queue = Queue::new(Duration::from_secs(60));
+        let first = queue.push(item(Kind::Extension, "ext"));
+        let id = first.id;
+        drop(first);
+        assert_eq!(queue.ids(), vec![id]);
+        assert_eq!(queue.push(item(Kind::Extension, "ext")).id, id);
+
+        let expired = Queue::new(Duration::ZERO);
+        drop(expired.push(item(Kind::Extension, "ext")));
+        assert!(expired.list().is_empty());
+    }
 }
