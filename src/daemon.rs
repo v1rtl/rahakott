@@ -19,7 +19,7 @@ use crate::{
     config::{ChainConfig, Config, Paths},
     decode::SignatureDb,
     ens::Ens,
-    etherscan::Etherscan,
+    verified::{Etherscan, Sourcify, Verified},
     keyring::{AccountView, Keyring, Unit},
     queue::{Payload, Queue},
     rpc::RpcError,
@@ -88,7 +88,7 @@ pub struct Daemon {
     pub keyring: Mutex<Keyring>,
     pub queue: Arc<Queue>,
     pub sigs: SignatureDb,
-    pub etherscan: Etherscan,
+    pub verified: Verified,
     pub ens: Ens,
     /// Submitted `wallet_sendCalls` batches by id.
     pub bundles: Mutex<HashMap<String, Bundle>>,
@@ -107,7 +107,13 @@ impl Daemon {
             sigs: SignatureDb::new(config.signature_cache(), config.offline),
             ens: Ens::default(),
             bundles: Mutex::default(),
-            etherscan: Etherscan::new(config.etherscan_api_key(), config.etherscan_cache(), config.etherscan_api_url.clone()),
+            verified: Verified::new(
+                (config.sourcify && !config.offline).then(|| Sourcify::new(&config.sourcify_url)),
+                config
+                    .etherscan_api_key()
+                    .filter(|_| !config.offline)
+                    .map(|key| Etherscan::new(key, config.etherscan_cache(), config.etherscan_api_url.clone())),
+            ),
             state: Mutex::new(state),
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,

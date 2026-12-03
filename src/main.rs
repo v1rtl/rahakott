@@ -6,7 +6,6 @@ mod control;
 mod daemon;
 mod decode;
 mod ens;
-mod etherscan;
 mod keyring;
 mod keystore;
 mod queue;
@@ -16,6 +15,7 @@ mod state;
 mod subscriptions;
 mod tx;
 mod typed_v1;
+mod verified;
 
 use std::path::PathBuf;
 

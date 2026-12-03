@@ -17,7 +17,7 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::etherscan::VerifiedContract;
+use crate::verified::VerifiedContract;
 
 const SELECTOR_LOOKUP_URL: &str = "https://api.4byte.sourcify.dev/signature-database/v1/lookup";
 

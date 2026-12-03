@@ -18,7 +18,7 @@ use crate::{
     assets::IERC20,
     daemon::Daemon,
     decode::{DecodedCall, SignatureDb, decode_function},
-    etherscan::VerifiedContract,
+    verified::VerifiedContract,
     rpc::RpcError,
 };
 
@@ -146,7 +146,7 @@ impl PreparedTx {
             match &self.decoded {
                 Some(call) => {
                     if let Some(contract) = &call.contract {
-                        rows.push(("contract".into(), format!("{contract} (verified)")));
+                        rows.push(("contract".into(), contract.clone()));
                     }
                     rows.push(("function".into(), call.signature.clone()));
                     for (i, arg) in call.args.iter().enumerate() {
@@ -212,7 +212,7 @@ pub async fn prepare(
 ) -> Result<PreparedTx, RpcError> {
     let symbol = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?.symbol;
     let provider = &d.provider(chain_id)?;
-    let (sigs, etherscan) = (&d.sigs, &d.etherscan);
+    let (sigs, verified_db) = (&d.sigs, &d.verified);
     let from = req.from.ok_or_else(|| RpcError::invalid_params("transaction has no `from`"))?;
     let mut caller_set = vec![];
     for (field, set) in [
@@ -245,7 +245,7 @@ pub async fn prepare(
     fill_fees(provider, &mut req).await?;
 
     let verified = match req.to {
-        Some(TxKind::Call(to)) => etherscan.contract(chain_id, to).await,
+        Some(TxKind::Call(to)) => verified_db.contract(chain_id, to).await,
         _ => None,
     };
     let mut simulation = None;
@@ -272,7 +272,7 @@ pub async fn prepare(
             let verified_call = verified
                 .as_ref()
                 .and_then(|c| c.function(selector))
-                .and_then(|(func, name)| decode_function(func, &input, Some(name.to_owned())));
+                .and_then(|(func, label)| decode_function(func, &input, Some(label)));
             match verified_call {
                 Some(call) => Some(call),
                 None => sigs.decode_calldata(&input).await,
@@ -343,7 +343,7 @@ async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall
     let amount = if amount == U256::MAX {
         "unlimited".into()
     } else {
-        format_units(amount, decimals).ok()?
+        format_units(amount, decimals).map(trim_decimals).ok()?
     };
     Some(TokenAmount { symbol, decimals, amount })
 }
