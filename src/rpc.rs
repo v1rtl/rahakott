@@ -26,26 +26,22 @@ use crate::{
 
 pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
 
-/// Methods that need the origin to be approved (Frame's `protectedMethods.ts`).
+/// Methods that ask to connect an origin that isn't approved yet: connection requests, and
+/// signing or sending, which need a connected account. Reads such as `eth_accounts` or
+/// `wallet_getAssets` answer as unconnected instead, and adding a chain or token has its own
+/// queue item.
 const PROTECTED: &[&str] = &[
-    "eth_coinbase",
-    "eth_accounts",
     "eth_requestAccounts",
+    "wallet_requestPermissions",
     "eth_sendTransaction",
     "eth_signTransaction",
     "eth_sendRawTransaction",
     "personal_sign",
-    "personal_ecRecover",
     "eth_sign",
     "eth_signTypedData",
     "eth_signTypedData_v1",
     "eth_signTypedData_v3",
     "eth_signTypedData_v4",
-    "wallet_addEthereumChain",
-    "wallet_getEthereumChains",
-    "wallet_getAssets",
-    "wallet_watchAsset",
-    "wallet_requestPermissions",
     "wallet_sendCalls",
 ];
 
@@ -201,9 +197,7 @@ pub async fn handle(d: &Arc<Daemon>, source: &Source, mut raw: Value) -> Option<
         }
     }
 
-    let trusted_internal = origin == FRAME_EXTENSION && method == "wallet_getEthereumChains";
     if PROTECTED.contains(&method.as_str())
-        && !trusted_internal
         && let Err(err) = ensure_access(d, &origin, &method, chain_id).await
     {
         return Some(error_response(id, err));
@@ -320,7 +314,7 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
         "wallet_getEthereumChains" => Ok(chains_json(d)),
         "wallet_getAssets" => {
             let account = d.accounts_for(&ctx.origin).first().copied();
-            let account = account.ok_or_else(|| RpcError::unauthorized("no account selected"))?;
+            let account = account.ok_or_else(|| RpcError::unauthorized(format!("{} is not connected", ctx.origin)))?;
             Ok(assets::fetch(d, account).await)
         }
         "wallet_watchAsset" | "eth_watchAsset" => watch_asset(d, ctx, &params).await,
@@ -793,5 +787,26 @@ mod tests {
         let firefox = parse_extension(Some("moz-extension://abc"), Some("frame-extension")).unwrap();
         assert_eq!((firefox.browser, firefox.id.as_str()), ("firefox", "abc"));
         assert!(parse_extension(Some("chrome-extension://other"), Some("frame-extension")).is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_dont_ask_to_connect() {
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rpc-test-home");
+        let config = crate::config::Config { offline: true, ..Default::default() };
+        let d = Daemon::new(config, crate::config::Paths::new(Some(home)).unwrap()).unwrap();
+        let source = Source { header_origin: Some("https://example.com".into()), extension: None, conn: None };
+        let call = |method: &str| {
+            let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": [] });
+            handle(&d, &source, payload)
+        };
+
+        assert_eq!(call("eth_accounts").await.unwrap()["result"], json!([]));
+        assert_eq!(call("eth_coinbase").await.unwrap()["result"], Value::Null);
+        assert_eq!(call("wallet_getPermissions").await.unwrap()["result"], json!([]));
+        assert_eq!(call("wallet_getAssets").await.unwrap()["error"]["code"], 4100);
+        assert!(call("wallet_getEthereumChains").await.unwrap()["result"].is_array());
+        // No account is selected, so a connection request fails instead of queueing.
+        assert_eq!(call("eth_requestAccounts").await.unwrap()["error"]["code"], 4001);
+        assert!(d.queue.list().is_empty());
     }
 }
