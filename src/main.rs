@@ -51,7 +51,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Unlock a keystore: an address, a Foundry keystore name, or a Frame signer id prefix.
+    /// Unlock a keystore and select it: an address, a Foundry keystore name, or a Frame signer id prefix.
     Unlock { target: String },
     /// Lock a keystore, or every unlocked key.
     Lock { target: Option<String> },
