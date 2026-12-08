@@ -12,7 +12,9 @@ axum = { version = "0.8.9", features = ["ws"] }
 cbc = { version = "0.1", features = ["std"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 coins-bip32 = "0.17.2"
+console = "0.16"
 const-hex = "1.20.0"
+data-encoding = "2.11"
 dialoguer = "0.12.0"
 ens-normalize-rs = "0.2.0"
 foundry-block-explorers = "0.24"

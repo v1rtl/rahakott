@@ -221,7 +221,7 @@ async fn ensure_extension(d: &Arc<Daemon>, ext: &Extension) -> Result<(), RpcErr
     if d.state.lock().unwrap().known_extensions.get(&ext.id).copied() == Some(true) {
         return Ok(());
     }
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::Extension,
         origin: format!("{}-extension://{}", ext.browser, ext.id),
         method: "connect".into(),
@@ -232,7 +232,7 @@ async fn ensure_extension(d: &Arc<Daemon>, ext: &Extension) -> Result<(), RpcErr
         data: json!({ "browser": ext.browser, "id": ext.id }),
         payload: Payload::Extension { id: ext.id.clone() },
         dedupe: Some(format!("extension:{}", ext.id)),
-    });
+    }).await;
     waiter.wait().await.map(|_| ()).map_err(|_| {
         RpcError::rejected(format!(
             "Permission denied, approve connection from Frame Companion with id {} in rahakott to continue",
@@ -252,23 +252,19 @@ async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u6
     if d.state.lock().unwrap().is_permitted(account, origin) {
         return Ok(());
     }
-    // The header already shows the origin and the account's address.
-    let summary = match d.ens.name(d, account, chain_id).await {
-        Some(name) => format!("connect to {name}"),
-        None => "connect".into(),
-    };
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::Access,
         origin: origin.into(),
         method: method.into(),
         account: Some(account),
         chain_id,
-        summary,
+        // The header already shows the origin and the account.
+        summary: "connect".into(),
         details: vec![],
         data: json!({ "origin": origin, "account": account }),
         payload: Payload::Access { address: account, origin: origin.into() },
         dedupe: Some(format!("access:{account}:{origin}")),
-    });
+    }).await;
     waiter.wait().await.map(|_| ()).map_err(|_| denied())
 }
 
@@ -398,7 +394,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         None => details.push(("message (hex)".into(), message.to_string())),
     }
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::Sign,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -409,7 +405,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         data: json!({ "message": message, "text": text }),
         payload: Payload::Sign { address, message },
         dedupe: None,
-    });
+    }).await;
     waiter.wait().await
 }
 
@@ -461,7 +457,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
     details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default()));
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
 
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::TypedData,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -476,7 +472,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         data,
         payload: Payload::TypedData { address, data: Box::new(typed) },
         dedupe: None,
-    });
+    }).await;
     waiter.wait().await
 }
 
@@ -495,7 +491,7 @@ async fn sign_typed_data_v1(
     let mut details = vec![("account".to_owned(), address.to_string()), ("format".into(), "legacy typed data (v1)".into())];
     details.extend(typed.rows());
     details.push(("hash".into(), hash.to_string()));
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::TypedData,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -506,7 +502,7 @@ async fn sign_typed_data_v1(
         data: data.clone(),
         payload: Payload::TypedDataV1 { address, hash },
         dedupe: None,
-    });
+    }).await;
     waiter.wait().await
 }
 
@@ -522,7 +518,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
 
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::Transaction,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -533,7 +529,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
         data: prepared.data(),
         payload: Payload::Transaction(Box::new(prepared)),
         dedupe: None,
-    });
+    }).await;
     waiter.wait().await
 }
 
@@ -544,7 +540,7 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
     let upgrade = matches!(prepared.mode, batch::Mode::Atomic { upgrade: true, .. });
     let mut details = prepared.details();
     d.ens.annotate(d, prepared.chain_id, &mut details).await;
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::Calls,
         origin: ctx.origin.clone(),
         method: "wallet_sendCalls".into(),
@@ -555,7 +551,7 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
         data: prepared.data(),
         payload: Payload::Calls(Box::new(prepared)),
         dedupe: None,
-    });
+    }).await;
     match waiter.wait().await {
         Err(e) if upgrade && e.code == 4001 => Err(RpcError::new(5750, "the account upgrade needed for an atomic batch was rejected")),
         other => other,
@@ -589,7 +585,7 @@ async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<
     if let Some(explorer) = &chain.explorer {
         details.push(("explorer".into(), explorer.clone()));
     }
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::AddChain,
         origin: ctx.origin.clone(),
         method: "wallet_addEthereumChain".into(),
@@ -600,7 +596,7 @@ async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<
         data: json!({ "chainId": chain_id, "chain": chain }),
         payload: Payload::AddChain { origin: ctx.origin.clone(), chain_id, chain },
         dedupe: Some(format!("add-chain:{}:{chain_id}", ctx.origin)),
-    });
+    }).await;
     waiter.wait().await
 }
 
@@ -628,7 +624,7 @@ async fn watch_asset(d: &Arc<Daemon>, ctx: &Ctx, params: &Value) -> Result<Value
 
     let mut details = vec![
         ("token".to_owned(), address.to_string()),
-        ("chain".into(), chain_id.to_string()),
+        ("chain".into(), format!("{} ({chain_id})", d.chain_label(chain_id))),
         ("claimed".into(), format!("{claimed_symbol}, {} decimals", claimed_decimals.map(|d| d.to_string()).unwrap_or("?".into()))),
     ];
     let token = match &onchain {
@@ -646,7 +642,7 @@ async fn watch_asset(d: &Arc<Daemon>, ctx: &Ctx, params: &Value) -> Result<Value
             return Err(RpcError::invalid_params(format!("{address} on chain {chain_id} doesn't respond like an ERC-20 token")));
         }
     };
-    let waiter = d.queue.push(NewItem {
+    let waiter = d.push(NewItem {
         kind: Kind::AddToken,
         origin: ctx.origin.clone(),
         method: "wallet_watchAsset".into(),
@@ -657,7 +653,7 @@ async fn watch_asset(d: &Arc<Daemon>, ctx: &Ctx, params: &Value) -> Result<Value
         data: json!({ "address": address, "token": token, "claimed": options }),
         payload: Payload::AddToken { chain_id, address, token },
         dedupe: Some(format!("add-token:{chain_id}:{address}")),
-    });
+    }).await;
     waiter.wait().await
 }
 

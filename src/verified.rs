@@ -23,8 +23,6 @@ const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug)]
 pub struct VerifiedContract {
     pub name: String,
-    /// Where the verification came from.
-    pub source: &'static str,
     pub abi: JsonAbi,
     /// The implementation, when this is a proxy.
     pub implementation: Option<(Address, Arc<VerifiedContract>)>,
@@ -39,7 +37,7 @@ impl VerifiedContract {
         {
             return Some(found);
         }
-        let label = format!("{}, verified on {}", self.name, self.source);
+        let label = format!("{} ✅", self.name);
         self.abi.functions().find(|f| f.selector() == selector).map(|f| (f, label))
     }
 
@@ -180,7 +178,7 @@ impl Sourcify {
             .filter(|p| p.is_proxy)
             .and_then(|p| p.implementations.into_iter().next())
             .map(|i| i.address);
-        Ok(Some((VerifiedContract { name, source: "Sourcify", abi, implementation: None }, implementation)))
+        Ok(Some((VerifiedContract { name, abi, implementation: None }, implementation)))
     }
 }
 
@@ -232,7 +230,7 @@ impl Etherscan {
                 let Some(item) = meta.items.into_iter().next() else { return Ok(None) };
                 let Ok(abi) = item.abi() else { return Ok(None) };
                 let implementation = if item.proxy == 0 { None } else { item.implementation };
-                let contract = VerifiedContract { name: item.contract_name, source: "Etherscan", abi, implementation: None };
+                let contract = VerifiedContract { name: item.contract_name, abi, implementation: None };
                 Ok(Some((contract, implementation)))
             }
             Err(EtherscanError::ContractCodeNotVerified(_)) => Ok(None),
@@ -340,7 +338,7 @@ mod tests {
         let proxy = verified.contract(1, PROXY.parse().unwrap()).await.unwrap();
         assert_eq!(proxy.name, "TransparentProxy");
         let (function, defined_in) = proxy.function(transfer()).unwrap();
-        assert_eq!(defined_in, "Token, verified on Etherscan");
+        assert_eq!(defined_in, "Token ✅");
         assert_eq!(function.inputs[1].name, "amount");
         assert!(proxy.error(Error::parse("InsufficientBalance(uint256)").unwrap().selector()).is_some());
 
@@ -354,7 +352,7 @@ mod tests {
         let verified = Verified::new(Some(sourcify), None);
         let proxy = verified.contract(1, SOURCIFY_PROXY.parse().unwrap()).await.unwrap();
         let (function, defined_in) = proxy.function(transfer()).unwrap();
-        assert_eq!(defined_in, "SourcifyToken, verified on Sourcify");
+        assert_eq!(defined_in, "SourcifyToken ✅");
         assert_eq!(function.inputs[0].name, "recipient");
     }
 
@@ -366,8 +364,8 @@ mod tests {
         // Sourcify doesn't know this proxy, so it comes from Etherscan; its implementation is on
         // Sourcify, which wins.
         let proxy = verified.contract(1, PROXY.parse().unwrap()).await.unwrap();
-        assert_eq!(proxy.source, "Etherscan");
+        assert_eq!(proxy.name, "TransparentProxy");
         let (_, defined_in) = proxy.function(transfer()).unwrap();
-        assert_eq!(defined_in, "SourcifyToken, verified on Sourcify");
+        assert_eq!(defined_in, "SourcifyToken ✅");
     }
 }

@@ -57,6 +57,12 @@ pub struct Item {
     pub method: String,
     pub account: Option<Address>,
     pub chain_id: u64,
+    /// The chain as shown, e.g. `ethereum`.
+    #[serde(default)]
+    pub chain: String,
+    /// The account's primary ENS name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     pub created_at: u64,
     pub expires_at: u64,
     pub summary: String,
@@ -123,7 +129,7 @@ impl Queue {
     }
 
     /// Adds an item, or joins a pending one with the same dedupe key.
-    pub fn push(self: &Arc<Self>, new: NewItem) -> Waiter {
+    pub fn push(self: &Arc<Self>, new: NewItem, chain: String, account_name: Option<String>) -> Waiter {
         self.prune_expired();
         if let Some(key) = &new.dedupe
             && let Some(waiter) = self.find_dedupe(key)
@@ -139,6 +145,8 @@ impl Queue {
             method: new.method,
             account: new.account,
             chain_id: new.chain_id,
+            chain,
+            account_name,
             created_at: now,
             expires_at: now + self.timeout.as_secs(),
             summary: new.summary,
@@ -305,21 +313,21 @@ mod tests {
     #[test]
     fn dropped_caller_removes_item() {
         let queue = Queue::new(Duration::from_secs(60));
-        drop(queue.push(item(Kind::Access, "a")));
+        drop(queue.push(item(Kind::Access, "a"), String::new(), None));
         assert!(queue.list().is_empty());
     }
 
     #[test]
     fn extension_request_outlives_caller_until_expiry() {
         let queue = Queue::new(Duration::from_secs(60));
-        let first = queue.push(item(Kind::Extension, "ext"));
+        let first = queue.push(item(Kind::Extension, "ext"), String::new(), None);
         let id = first.id;
         drop(first);
         assert_eq!(queue.ids(), vec![id]);
-        assert_eq!(queue.push(item(Kind::Extension, "ext")).id, id);
+        assert_eq!(queue.push(item(Kind::Extension, "ext"), String::new(), None).id, id);
 
         let expired = Queue::new(Duration::ZERO);
-        drop(expired.push(item(Kind::Extension, "ext")));
+        drop(expired.push(item(Kind::Extension, "ext"), String::new(), None));
         assert!(expired.list().is_empty());
     }
 }
