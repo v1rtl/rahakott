@@ -2,6 +2,7 @@ mod assets;
 mod batch;
 mod cli;
 mod config;
+mod contenthash;
 mod control;
 mod daemon;
 mod decode;
@@ -10,6 +11,7 @@ mod keyring;
 mod keystore;
 mod queue;
 mod rpc;
+mod safe;
 mod server;
 mod state;
 mod subscriptions;
@@ -33,8 +35,18 @@ struct Cli {
     /// Config and state directory.
     #[arg(long, global = true, env = "RAHAKOTT_HOME")]
     home: Option<PathBuf>,
+    /// Colour output: `auto` colours only a terminal.
+    #[arg(long, global = true, value_enum, default_value_t = Color::Auto)]
+    color: Color,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Subcommand)]
@@ -85,6 +97,12 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // `auto` keeps console's own detection: a terminal, honouring NO_COLOR and CLICOLOR.
+    match cli.color {
+        Color::Auto => {}
+        Color::Always => console::set_colors_enabled(true),
+        Color::Never => console::set_colors_enabled(false),
+    }
     let paths = Paths::new(cli.home)?;
     let default_level = if matches!(cli.command, Command::Daemon) { "rahakott=info" } else { "warn" };
     tracing_subscriber::fmt()

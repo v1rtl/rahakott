@@ -21,7 +21,7 @@ use crate::{
     ens::Ens,
     verified::{Etherscan, Sourcify, Verified},
     keyring::{AccountView, Keyring, Unit},
-    queue::{Payload, Queue},
+    queue::{NewItem, Payload, Queue, Waiter},
     rpc::RpcError,
     state::{OriginState, State},
     tx::{self, FeeOverrides, eth},
@@ -79,6 +79,9 @@ pub struct ApproveParams {
     pub overrides: FeeOverrides,
     #[serde(default)]
     pub dry_run: bool,
+    /// Sign even though simulation failed.
+    #[serde(default)]
+    pub force: bool,
 }
 
 pub struct Daemon {
@@ -162,6 +165,21 @@ impl Daemon {
 
     pub fn chain(&self, id: u64) -> Option<ChainConfig> {
         self.chains().into_iter().find(|(known, _)| *known == id).map(|(_, c)| c)
+    }
+
+    /// How a chain is shown: `ethereum`, or `chain 12345` when it isn't configured.
+    pub fn chain_label(&self, id: u64) -> String {
+        self.chain(id).map_or_else(|| format!("chain {id}"), |c| c.name.to_lowercase())
+    }
+
+    /// Queues a request, labelled with its chain's name and the account's primary name.
+    pub async fn push(&self, new: NewItem) -> Waiter {
+        let chain = self.chain_label(new.chain_id);
+        let account_name = match new.account {
+            Some(account) => self.ens.name(self, account, new.chain_id).await,
+            None => None,
+        };
+        self.queue.push(new, chain, account_name)
     }
 
     pub fn provider(&self, chain_id: u64) -> Result<DynProvider, RpcError> {
@@ -513,9 +531,15 @@ impl Daemon {
             return Ok((Value::Null, json!({
                 "changes": changes,
                 "warnings": warnings,
+                "simulationFailed": preview_batch.tx.simulation.is_some(),
                 "needsPassword": needs_password,
                 "details": details,
             })));
+        }
+        if let Some(reason) = &edited.simulation
+            && !params.force
+        {
+            return Err((ControlError::new(unsimulated(reason)), None));
         }
         let keep = Some(Payload::Calls(Box::new(batch.clone())));
         let signer = match self.signer(batch.from, params.password.clone()).await {
@@ -578,6 +602,7 @@ impl Daemon {
             "changes": changes,
             "notes": notes,
             "warnings": warnings,
+            "simulationFailed": tx.simulation.is_some(),
             "maxCost": tx.max_cost().map(|c| format!("{} {}", eth(c), tx.symbol)),
             "balance": tx.balance.map(|b| format!("{} {}", eth(b), tx.symbol)),
             "needsPassword": needs_password,
@@ -585,6 +610,11 @@ impl Daemon {
         });
         if params.dry_run {
             return Ok((Value::Null, preview));
+        }
+        if let Some(reason) = &tx.simulation
+            && !params.force
+        {
+            return Err((ControlError::new(unsimulated(reason)), None));
         }
 
         for (field, before, after) in &changes {
@@ -622,4 +652,8 @@ async fn decrypt(unit: Unit, password: String) -> Result<Vec<PrivateKeySigner>, 
         .await
         .map_err(|e| ControlError::new(e.to_string()))?
         .map_err(Into::into)
+}
+
+fn unsimulated(reason: &str) -> String {
+    format!("simulation failed ({reason}); approve with --force to sign anyway")
 }

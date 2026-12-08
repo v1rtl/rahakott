@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     daemon::Daemon,
-    decode::DecodedCall,
+    decode::{DecodedCall, contract_label},
     rpc::RpcError,
     tx::{self, FeeOverrides, PreparedTx, Simulation, eth},
 };
@@ -230,14 +230,8 @@ async fn decode(d: &Daemon, chain_id: u64, to: Address, data: &[u8]) -> Option<D
     if data.len() < 4 {
         return None;
     }
-    let selector = alloy::primitives::Selector::from_slice(&data[..4]);
-    if let Some(contract) = d.verified.contract(chain_id, to).await
-        && let Some((func, label)) = contract.function(selector)
-        && let Some(call) = crate::decode::decode_function(func, data, Some(label))
-    {
-        return Some(call);
-    }
-    d.sigs.decode_calldata(data).await
+    let contract = d.verified.contract(chain_id, to).await;
+    d.sigs.decode_call(data, contract.as_deref()).await
 }
 
 impl PreparedBatch {
@@ -248,18 +242,16 @@ impl PreparedBatch {
             Mode::Sequential => "sequential",
         };
         let value: U256 = self.calls.iter().map(|c| c.value).sum();
-        let mut summary = format!("batch of {} calls ({mode})", self.calls.len());
+        let mut summary = if self.tx.simulation.is_some() { "⚠ reverts · ".to_owned() } else { String::new() };
+        summary.push_str(&format!("batch of {} calls ({mode})", self.calls.len()));
         if !value.is_zero() {
             summary.push_str(&format!(" · {} {}", eth(value), self.tx.symbol));
-        }
-        if self.tx.simulation.is_some() {
-            summary.push_str(" · ⚠ reverts");
         }
         summary
     }
 
     pub fn details(&self) -> Vec<(String, String)> {
-        let mut rows = vec![("from".to_owned(), self.from.to_string()), ("chain".into(), self.chain_id.to_string())];
+        let mut rows = vec![("from".to_owned(), self.from.to_string()), ("chain".into(), format!("{} ({})", self.tx.chain_name, self.chain_id))];
         match self.mode {
             Mode::Atomic { executor, upgrade: false } => {
                 rows.push(("mode".into(), format!("atomic, one transaction through ERC-7821 executor {executor}")));
@@ -280,19 +272,11 @@ impl PreparedBatch {
             if !call.value.is_zero() {
                 rows.push(("  value".into(), format!("{} {}", eth(call.value), self.tx.symbol)));
             }
+            if !call.data.is_empty() {
+                rows.push(("  contract".into(), contract_label(call.decoded.as_ref())));
+            }
             match &call.decoded {
-                Some(decoded) => {
-                    let contract = decoded.contract.as_ref().map(|c| format!(" ({c})")).unwrap_or_default();
-                    rows.push(("  function".into(), format!("{}{contract}", decoded.signature)));
-                    for (j, arg) in decoded.args.iter().enumerate() {
-                        let label = if arg.name.is_empty() {
-                            format!("    [{j}] {}", arg.ty)
-                        } else {
-                            format!("    [{j}] {} ({})", arg.name, arg.ty)
-                        };
-                        rows.push((label, arg.value.clone()));
-                    }
-                }
+                Some(decoded) => rows.push(("  function".into(), decoded.display())),
                 None if call.data.is_empty() => {}
                 None => rows.push(("  data".into(), format!("{} bytes, unknown selector", call.data.len()))),
             }

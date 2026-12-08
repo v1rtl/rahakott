@@ -5,7 +5,8 @@ use std::io::{IsTerminal, Read};
 use alloy::primitives::{U256, utils::parse_units};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use serde_json::json;
+use console::style;
+use serde_json::{Value, json};
 
 use crate::{
     config::Paths,
@@ -61,20 +62,9 @@ pub struct ApproveArgs {
     /// Don't ask for confirmation.
     #[arg(short, long)]
     yes: bool,
-}
-
-impl ApproveArgs {
-    fn for_id(id: u64) -> Self {
-        Self {
-            id: Some(id),
-            max_fee: None,
-            priority_fee: None,
-            gas_price: None,
-            gas_limit: None,
-            blob_fee: None,
-            yes: false,
-        }
-    }
+    /// Sign even though the transaction failed to simulate.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Parses `30gwei`, `0.5gwei`, `1ether`, `100wei`, or a bare number of gwei, into wei.
@@ -214,7 +204,7 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
             }
             print_item(&serde_json::from_value(item)?);
         }
-        QueueCommand::Approve(args) => approve(&mut c, args, false).await?,
+        QueueCommand::Approve(args) => approve(&mut c, args).await?,
         QueueCommand::Reject { id, all } => {
             if id.is_none() && !all {
                 bail!("pass a request id or --all");
@@ -258,7 +248,8 @@ fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
     if !std::io::stdin().is_terminal() {
         bail!("pass a request id when stdin isn't a terminal");
     }
-    let labels: Vec<String> = items.iter().map(|i| format!("#{} {} — {}", i.id, i.origin, i.summary)).collect();
+    // dialoguer puts two columns of marker before each item.
+    let labels: Vec<String> = items.iter().map(|i| fit(&format!("#{} {} — {}", i.id, i.origin, i.summary), 2)).collect();
     let pick = dialoguer::Select::new().with_prompt(prompt).items(&labels).default(0).interact_opt()?;
     Ok(pick.map(|i| items[i].id))
 }
@@ -269,8 +260,8 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
     loop {
         let Some(id) = pick(&items, "Open which request? (esc to quit)")? else { return Ok(()) };
         let outcome = async {
-            let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
-            print_item(&item);
+            let overrides = FeeOverrides::default();
+            let (item, preview) = show(c, id, &overrides).await?;
             println!();
             let action = dialoguer::Select::new()
                 .with_prompt(format!("#{id}"))
@@ -278,7 +269,7 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
                 .default(0)
                 .interact_opt()?;
             match action {
-                Some(0) => approve(c, ApproveArgs::for_id(id), true).await,
+                Some(0) => submit(c, &item, &preview, &overrides, false).await,
                 Some(1) => {
                     c.call("queue_reject", json!({ "id": id })).await.map_err(control)?;
                     println!("rejected #{id}");
@@ -299,9 +290,7 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
     }
 }
 
-/// `browsed`: the request was already shown and the user chose to approve it, so only a
-/// transaction's final form (with fees and warnings) is shown and confirmed again.
-async fn approve(c: &mut Client, args: ApproveArgs, browsed: bool) -> Result<()> {
+async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
     let id = match args.id {
         Some(id) => id,
         None => match pick(&list(c).await?, "Approve which request?")? {
@@ -316,34 +305,9 @@ async fn approve(c: &mut Client, args: ApproveArgs, browsed: bool) -> Result<()>
         gas_limit: args.gas_limit,
         blob_fee: args.blob_fee,
     };
-
-    let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
-    let preview = c
-        .call("queue_approve", json!({ "id": id, "overrides": overrides, "dryRun": true }))
-        .await
-        .map_err(control)?;
-
-    let is_tx = preview.get("details").is_some();
-    if is_tx {
-        // Transactions: show the final transaction, with edits applied.
-        let mut shown = item.clone();
-        shown.details = serde_json::from_value(preview["details"].clone())?;
-        print_item(&shown);
-        let changes: Vec<(String, String, String)> = serde_json::from_value(preview["changes"].clone())?;
-        if !changes.is_empty() {
-            println!("\nedits:");
-            for (field, before, after) in changes {
-                println!("  {field}: {before} → {after}");
-            }
-        }
-        for warning in preview["warnings"].as_array().into_iter().flatten() {
-            println!("⚠ {}", warning.as_str().unwrap_or_default());
-        }
-    } else if !browsed {
-        print_item(&item);
-    }
-
-    if !args.yes && (is_tx || !browsed) {
+    let (item, preview) = show(c, id, &overrides).await?;
+    check_simulation(&item, &preview, args.force)?;
+    if !args.yes {
         if !std::io::stdin().is_terminal() {
             bail!("pass -y to approve without a terminal");
         }
@@ -353,27 +317,69 @@ async fn approve(c: &mut Client, args: ApproveArgs, browsed: bool) -> Result<()>
             return Ok(());
         }
     }
+    submit(c, &item, &preview, &overrides, args.force).await
+}
 
+/// Prints a request as it would be approved: a transaction in its final form, with edits
+/// applied and any warnings. Returns the item and the dry-run preview.
+async fn show(c: &mut Client, id: u64, overrides: &FeeOverrides) -> Result<(Item, Value)> {
+    let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
+    let preview = c
+        .call("queue_approve", json!({ "id": id, "overrides": overrides, "dryRun": true }))
+        .await
+        .map_err(control)?;
+    if preview.get("details").is_none() {
+        print_item(&item);
+        return Ok((item, preview));
+    }
+    let mut shown = item.clone();
+    shown.details = serde_json::from_value(preview["details"].clone())?;
+    print_item(&shown);
+    let changes: Vec<(String, String, String)> = serde_json::from_value(preview["changes"].clone())?;
+    if !changes.is_empty() {
+        println!("\n{}", style("edits:").bold());
+        for (field, before, after) in changes {
+            println!("  {}: {before} → {after}", style(field).dim());
+        }
+    }
+    for warning in preview["warnings"].as_array().into_iter().flatten() {
+        println!("{}", style(format!("⚠ {}", warning.as_str().unwrap_or_default())).yellow());
+    }
+    Ok((item, preview))
+}
+
+async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &FeeOverrides, force: bool) -> Result<()> {
+    let id = item.id;
+    check_simulation(item, preview, force)?;
     let mut password_value = None;
     if preview["needsPassword"].as_bool().unwrap_or(false) {
         let account = item.account.map(|a| a.to_string()).unwrap_or_default();
         password_value = Some(password(&format!("Password for {account}"))?);
     }
     let result = c
-        .call("queue_approve", json!({ "id": id, "overrides": overrides, "password": password_value }))
+        .call("queue_approve", json!({ "id": id, "overrides": overrides, "password": password_value, "force": force }))
         .await
         .map_err(control)?;
+    let field = |key: &str| style(result[key].as_str().unwrap_or_default().to_owned()).cyan();
     match () {
         _ if result.get("bundle").is_some() => {
-            println!("submitted batch {}", result["bundle"].as_str().unwrap_or_default());
+            println!("submitted batch {}", field("bundle"));
             for hash in result["hashes"].as_array().into_iter().flatten() {
-                println!("sent {}", hash.as_str().unwrap_or_default());
+                println!("sent {}", style(hash.as_str().unwrap_or_default()).cyan());
             }
         }
-        _ if result.get("hash").is_some() => println!("sent {}", result["hash"].as_str().unwrap_or_default()),
-        _ if result.get("signature").is_some() => println!("signed {}", result["signature"].as_str().unwrap_or_default()),
-        _ if result.get("raw").is_some() => println!("signed {}", result["raw"].as_str().unwrap_or_default()),
+        _ if result.get("hash").is_some() => println!("sent {}", field("hash")),
+        _ if result.get("signature").is_some() => println!("signed {}", field("signature")),
+        _ if result.get("raw").is_some() => println!("signed {}", field("raw")),
         _ => println!("approved #{id}"),
+    }
+    Ok(())
+}
+
+/// A transaction that failed to simulate is only signed with `--force`.
+fn check_simulation(item: &Item, preview: &Value, force: bool) -> Result<()> {
+    if preview["simulationFailed"].as_bool().unwrap_or(false) && !force {
+        bail!("#{} failed to simulate; run `rahakott queue approve {} --force` to sign it anyway", item.id, item.id);
     }
     Ok(())
 }
@@ -389,16 +395,33 @@ fn age(item: &Item) -> String {
 
 fn print_header(item: &Item) {
     let kind = serde_json::to_value(item.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    let account = item.account.map(|a| a.to_string()).unwrap_or_else(|| "-".into());
-    println!(
-        "#{:<4} {kind:<12} {}  {}  {account}  chain {}  {}",
-        item.id,
-        item.origin,
-        item.method,
-        item.chain_id,
-        age(item)
+    let account = match (&item.account_name, item.account) {
+        (Some(name), _) => style(name.clone()).cyan().to_string(),
+        (None, Some(account)) => highlight(&account.to_string()),
+        (None, None) => "-".into(),
+    };
+    let chain = if item.chain.is_empty() { format!("chain {}", item.chain_id) } else { item.chain.clone() };
+    let header = format!(
+        "{} {} {}  {}  {}  {}  {}",
+        style(format!("#{:<4}", item.id)).bold(),
+        style(format!("{kind:<12}")).magenta(),
+        style(&item.origin).bold(),
+        style(&item.method).dim(),
+        account,
+        style(chain).dim(),
+        style(age(item)).dim(),
     );
-    println!("      {}", item.summary);
+    println!("{}", fit(&header, 0));
+    println!("      {}", fit(&highlight(&item.summary), 6));
+}
+
+/// Cuts a line to the terminal width, less `indent` columns already used. Left alone when
+/// stdout isn't a terminal.
+fn fit(line: &str, indent: usize) -> String {
+    match console::Term::stdout().size_checked() {
+        Some((_, cols)) => console::truncate_str(line, (cols as usize).saturating_sub(indent), "…").into_owned(),
+        None => line.to_owned(),
+    }
 }
 
 fn print_item(item: &Item) {
@@ -408,18 +431,71 @@ fn print_item(item: &Item) {
     }
     let width = item.details.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     for (label, value) in &item.details {
+        let warning = label.starts_with('⚠');
+        let paint = |s: &str| if warning { style(s).yellow().to_string() } else { highlight(s) };
+        let padded = format!("{label:<width$}");
+        let label = if warning { style(padded).yellow().bold() } else { style(padded).dim() };
         let mut lines = value.lines();
-        println!("  {label:<width$}  {}", lines.next().unwrap_or_default());
+        println!("  {label}  {}", paint(lines.next().unwrap_or_default()));
         for line in lines {
-            println!("  {:<width$}  {line}", "");
+            println!("  {:<width$}  {}", "", paint(line));
         }
     }
     if !item.history.is_empty() {
-        println!("\nhistory:");
+        println!("\n{}", style("history:").bold());
         for entry in &item.history {
             println!("  {entry}");
         }
     }
+}
+
+/// Colours a value: strings, hex, numbers, function and struct names, and `name =` arguments.
+fn highlight(s: &str) -> String {
+    if !console::colors_enabled() {
+        return s.to_owned();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let take = |from: usize, keep: &dyn Fn(char) -> bool| {
+        let mut end = from;
+        while end < chars.len() && keep(chars[end]) {
+            end += 1;
+        }
+        end
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let (end, painted) = if c == '"' {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] != '"' {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            let end = (end + 1).min(chars.len());
+            (end, style(chars[i..end].iter().collect::<String>()).green())
+        } else if c == '0' && chars.get(i + 1) == Some(&'x') {
+            let end = take(i + 2, &|c| c.is_ascii_hexdigit());
+            (end, style(chars[i..end].iter().collect::<String>()).cyan())
+        } else if c.is_ascii_digit() {
+            let end = take(i, &|c| c.is_ascii_alphanumeric() || c == '.');
+            (end, style(chars[i..end].iter().collect::<String>()).yellow())
+        } else if c.is_alphabetic() || c == '_' {
+            let end = take(i, &|c| c.is_alphanumeric() || c == '_');
+            let word = chars[i..end].iter().collect::<String>();
+            let rest: String = chars[end..chars.len().min(end + 3)].iter().collect();
+            let word = match () {
+                _ if rest.starts_with('(') => style(word).bold(),
+                _ if rest == " = " => style(word).blue(),
+                _ => style(word),
+            };
+            (end, word)
+        } else {
+            (i + 1, style(c.to_string()))
+        };
+        out.push_str(&painted.to_string());
+        i = end;
+    }
+    out
 }
 
 #[cfg(test)]

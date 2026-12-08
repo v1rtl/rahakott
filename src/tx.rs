@@ -5,7 +5,7 @@ use alloy::{
     consensus::TxEnvelope,
     eips::{BlockNumberOrTag, eip2718::Encodable2718},
     network::{EthereumWallet, NetworkTransactionBuilder},
-    primitives::{Address, Bytes, Selector, TxKind, U256, utils::format_units},
+    primitives::{Address, Bytes, TxKind, U256, utils::format_units},
     providers::{DynProvider, Provider},
     rpc::types::{TransactionRequest, state::StateOverride},
     signers::local::PrivateKeySigner,
@@ -17,9 +17,10 @@ use serde_json::json;
 use crate::{
     assets::IERC20,
     daemon::Daemon,
-    decode::{DecodedCall, SignatureDb, decode_function},
+    decode::{DecodedCall, SignatureDb, contract_label},
     verified::VerifiedContract,
     rpc::RpcError,
+    safe::{self, SafeTx},
 };
 
 /// Blob gas per blob (EIP-4844).
@@ -44,6 +45,7 @@ pub struct TokenAmount {
 pub struct PreparedTx {
     pub request: TransactionRequest,
     pub chain_id: u64,
+    pub chain_name: String,
     pub symbol: String,
     /// `eth_sendTransaction` broadcasts; `eth_signTransaction` only returns the raw tx.
     pub send: bool,
@@ -54,6 +56,8 @@ pub struct PreparedTx {
     pub simulation: Option<String>,
     pub decoded: Option<DecodedCall>,
     pub token: Option<TokenAmount>,
+    /// What an `execTransaction` call makes the Safe do.
+    pub safe: Option<SafeTx>,
     pub balance: Option<U256>,
 }
 
@@ -85,22 +89,26 @@ impl PreparedTx {
 
     pub fn summary(&self) -> String {
         let value = self.request.value.unwrap_or_default();
-        let mut summary = match self.request.to {
+        let mut parts = vec![];
+        if self.simulation.is_some() {
+            parts.push("⚠ reverts".to_owned());
+        }
+        parts.push(match self.request.to {
             Some(TxKind::Call(to)) if value.is_zero() => format!("call {to}"),
             Some(TxKind::Call(to)) => format!("send {} {} to {to}", eth(value), self.symbol),
             _ if value.is_zero() => "deploy contract".into(),
             _ => format!("deploy contract with {} {}", eth(value), self.symbol),
-        };
-        if let Some(call) = &self.decoded {
-            summary.push_str(&format!(" · {}", call.signature));
-        }
+        });
         if let Some(token) = &self.token {
-            summary.push_str(&format!(" · {} {}", token.amount, token.symbol));
+            parts.push(format!("{} {}", token.amount, token.symbol));
         }
-        if self.simulation.is_some() {
-            summary.push_str(" · ⚠ reverts");
+        // Last, since a long call is cut to fit the terminal.
+        match (&self.safe, &self.decoded) {
+            (Some(safe), _) => parts.push(safe.summary(&self.symbol)),
+            (None, Some(call)) => parts.push(call.inline()),
+            (None, None) => {}
         }
-        summary
+        parts.join(" · ")
     }
 
     pub fn details(&self) -> Vec<(String, String)> {
@@ -110,12 +118,15 @@ impl PreparedTx {
             Some(TxKind::Call(to)) => rows.push(("to".into(), to.to_string())),
             _ => rows.push(("to".into(), "(contract deployment)".into())),
         }
-        rows.push(("value".into(), format!("{} {}", eth(r.value.unwrap_or_default()), self.symbol)));
-        rows.push(("chain".into(), self.chain_id.to_string()));
+        if let Some(value) = r.value.filter(|v| !v.is_zero()) {
+            rows.push(("value".into(), format!("{} {}", eth(value), self.symbol)));
+        }
+        rows.push(("chain".into(), format!("{} ({})", self.chain_name, self.chain_id)));
         let mark = |field: &str| if self.caller_set.contains(&field) { " (caller-set)" } else { "" };
         rows.push(("nonce".into(), format!("{}{}", opt(r.nonce), mark("nonce"))));
         rows.push(("type".into(), format!("{:?}", self.fee_model()).to_lowercase()));
-        let estimate = self.estimate.map(|e| format!(" (estimate {e})")).unwrap_or_default();
+        let estimate =
+            self.estimate.filter(|e| Some(*e) != r.gas).map(|e| format!(" (estimate {e})")).unwrap_or_default();
         rows.push(("gas limit".into(), format!("{}{}{estimate}", opt(r.gas), mark("gas"))));
         match self.fee_model() {
             FeeModel::Legacy => {
@@ -143,19 +154,15 @@ impl PreparedTx {
         }
         let input = r.input.input().cloned().unwrap_or_default();
         if !input.is_empty() {
+            rows.push(("contract".into(), contract_label(self.decoded.as_ref())));
             match &self.decoded {
                 Some(call) => {
-                    if let Some(contract) = &call.contract {
-                        rows.push(("contract".into(), contract.clone()));
-                    }
-                    rows.push(("function".into(), call.signature.clone()));
-                    for (i, arg) in call.args.iter().enumerate() {
-                        let label = if arg.name.is_empty() {
-                            format!("  [{i}] {}", arg.ty)
-                        } else {
-                            format!("  [{i}] {} ({})", arg.name, arg.ty)
-                        };
-                        rows.push((label, arg.value.clone()));
+                    match &self.safe {
+                        Some(safe) => {
+                            rows.push(("function".into(), "execTransaction (Safe transaction)".into()));
+                            rows.extend(safe.rows(&self.symbol));
+                        }
+                        None => rows.push(("function".into(), call.display())),
                     }
                     if !call.alternatives.is_empty() {
                         rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
@@ -169,7 +176,6 @@ impl PreparedTx {
             if let Some(token) = &self.token {
                 rows.push(("token amount".into(), format!("{} {}", token.amount, token.symbol)));
             }
-            rows.push(("calldata".into(), format!("{} bytes", input.len())));
         }
         match &self.simulation {
             Some(reason) => rows.push(("⚠ simulation".into(), reason.clone())),
@@ -188,6 +194,7 @@ impl PreparedTx {
             "simulation": self.simulation,
             "decoded": self.decoded,
             "token": self.token,
+            "safe": self.safe,
             "balance": self.balance,
             "maxCost": self.max_cost(),
         })
@@ -210,7 +217,8 @@ pub async fn prepare(
     send: bool,
     sim: Simulation,
 ) -> Result<PreparedTx, RpcError> {
-    let symbol = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?.symbol;
+    let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+    let (symbol, chain_name) = (chain.symbol, chain.name.to_lowercase());
     let provider = &d.provider(chain_id)?;
     let (sigs, verified_db) = (&d.sigs, &d.verified);
     let from = req.from.ok_or_else(|| RpcError::invalid_params("transaction has no `from`"))?;
@@ -267,21 +275,15 @@ pub async fn prepare(
 
     let input = req.input.input().cloned().unwrap_or_default();
     let decoded = match req.to {
-        Some(TxKind::Call(_)) if input.len() >= 4 => {
-            let selector = Selector::from_slice(&input[..4]);
-            let verified_call = verified
-                .as_ref()
-                .and_then(|c| c.function(selector))
-                .and_then(|(func, label)| decode_function(func, &input, Some(label)));
-            match verified_call {
-                Some(call) => Some(call),
-                None => sigs.decode_calldata(&input).await,
-            }
-        }
+        Some(TxKind::Call(_)) if input.len() >= 4 => sigs.decode_call(&input, verified.as_deref()).await,
         _ => None,
     };
     let token = match (&decoded, req.to) {
         (Some(call), Some(TxKind::Call(to))) => token_amount(provider, to, call).await,
+        _ => None,
+    };
+    let safe = match req.to {
+        Some(TxKind::Call(to)) => safe::inspect(d, provider, chain_id, to, &input).await,
         _ => None,
     };
     let balance = provider.get_balance(from).await.ok();
@@ -289,6 +291,7 @@ pub async fn prepare(
     Ok(PreparedTx {
         request: req,
         chain_id,
+        chain_name,
         symbol,
         send,
         caller_set,
@@ -296,6 +299,7 @@ pub async fn prepare(
         simulation,
         decoded,
         token,
+        safe,
         balance,
     })
 }
@@ -329,7 +333,7 @@ async fn fill_fees(provider: &DynProvider, req: &mut TransactionRequest) -> Resu
     Ok(())
 }
 
-async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall) -> Option<TokenAmount> {
+pub async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall) -> Option<TokenAmount> {
     let amount = match call.signature.as_str() {
         "transfer(address,uint256)" | "approve(address,uint256)" => call.values.get(1),
         "transferFrom(address,address,uint256)" => call.values.get(2),

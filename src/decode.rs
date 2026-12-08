@@ -96,6 +96,47 @@ impl SignatureDb {
         Self { cache_path, offline, client, seen: Mutex::default() }
     }
 
+    /// Decodes a call with the contract's verified ABI, then the signature database. The items of
+    /// `multicall(bytes[])` and its variants are calls to the same contract and are decoded too.
+    pub async fn decode_call(&self, data: &[u8], contract: Option<&VerifiedContract>) -> Option<DecodedCall> {
+        let mut call = self.decode_one(data, contract).await?;
+        if !call.signature.starts_with("multicall") {
+            return Some(call);
+        }
+        for (arg, value) in call.args.iter_mut().zip(&call.values) {
+            let DynSolValue::Array(items) = value else { continue };
+            let mut inner = Vec::with_capacity(items.len());
+            for item in items {
+                let DynSolValue::Bytes(data) = item else { break };
+                inner.push(match self.decode_one(data, contract).await {
+                    Some(call) => call.display(),
+                    None => format!("0x{}", hex::encode(data)),
+                });
+            }
+            if inner.len() == items.len() && !inner.is_empty() {
+                arg.value = format!("[\n  {}\n]", inner.join(",\n").replace('\n', "\n  "));
+            }
+        }
+        Some(call)
+    }
+
+    async fn decode_one(&self, data: &[u8], contract: Option<&VerifiedContract>) -> Option<DecodedCall> {
+        let selector = Selector::from_slice(data.get(..4)?);
+        let verified = contract.and_then(|c| c.function(selector)).and_then(|(func, label)| decode_function(func, data, Some(label)));
+        let mut call = match verified {
+            Some(call) => call,
+            None => self.decode_calldata(data).await?,
+        };
+        // An ENS contenthash, shown as the URI it points to.
+        if call.signature == "setContenthash(bytes32,bytes)"
+            && let Some(DynSolValue::Bytes(hash)) = call.values.get(1)
+            && let Some(uri) = crate::contenthash::decode(hash)
+        {
+            call.args[1].value = uri;
+        }
+        Some(call)
+    }
+
     pub async fn decode_calldata(&self, data: &[u8]) -> Option<DecodedCall> {
         let selector = Selector::from_slice(data.get(..4)?);
         let candidates = self.lookup(Kind::Function, selector).await;
@@ -119,7 +160,7 @@ impl SignatureDb {
                 .inputs
                 .iter()
                 .zip(&values)
-                .map(|(p, v)| if p.name.is_empty() { format_value(v) } else { format!("{}: {}", p.name, format_value(v)) })
+                .map(|(p, v)| if p.name.is_empty() { format_value(v) } else { format!("{} = {}", p.name, format_value(v)) })
                 .collect();
             return format!("{}({})", error.name, args.join(", "));
         }
@@ -247,13 +288,78 @@ fn decode_with(candidates: &[String], data: &[u8]) -> Option<DecodedCall> {
     Some(first)
 }
 
+impl DecodedCall {
+    /// `renew(rd = RenewData(label = "alice", …), paymentToken = 0x…)`, one argument per line
+    /// when that's long. Arguments without a name in the ABI show their type instead.
+    pub fn display(&self) -> String {
+        let (name, args) = self.parts();
+        let line = format!("{name}({})", args.join(", "));
+        if line.chars().count() <= 80 && !line.contains('\n') {
+            line
+        } else {
+            format!("{name}(\n  {}\n)", args.join(",\n").replace('\n', "\n  "))
+        }
+    }
+
+    /// The call on one line, nested multicall items included.
+    pub fn inline(&self) -> String {
+        let (name, args) = self.parts();
+        let args: Vec<String> = args.iter().map(|a| one_line(a)).collect();
+        format!("{name}({})", args.join(", "))
+    }
+
+    fn parts(&self) -> (&str, Vec<String>) {
+        let name = self.signature.split('(').next().unwrap_or_default();
+        let args = self
+            .args
+            .iter()
+            .map(|a| if a.name.is_empty() { format!("{} {}", a.ty, a.value) } else { format!("{} = {}", a.name, a.value) })
+            .collect();
+        (name, args)
+    }
+}
+
+/// The verified contract that defines the call, as `Name ✅`, or `❓ unverified`.
+pub fn contract_label(call: Option<&DecodedCall>) -> String {
+    call.and_then(|c| c.contract.clone()).unwrap_or_else(|| "❓ unverified".into())
+}
+
+/// Joins a multi-line value back into one line: `[\n  a(\n    x\n  )\n]` becomes `[a(x)]`.
+fn one_line(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines().map(str::trim) {
+        let glue = !(out.is_empty() || out.ends_with(['(', '[']) || line.starts_with([')', ']']));
+        if glue {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 pub fn format_value(value: &DynSolValue) -> String {
     match value {
         DynSolValue::Address(a) => a.to_checksum(None),
         DynSolValue::Bool(b) => b.to_string(),
         DynSolValue::Int(i, _) => i.to_string(),
         DynSolValue::Uint(u, _) => format_uint(*u),
-        DynSolValue::FixedBytes(word, size) => format!("0x{}", hex::encode(&word[..*size])),
+        DynSolValue::FixedBytes(word, size) => {
+            let bytes = &word[..*size];
+            // Short strings packed into fixed bytes, like a referrer tag.
+            let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+            let text = std::str::from_utf8(&bytes[..end])
+                .ok()
+                .filter(|t| t.len() >= 3 && t.bytes().all(|b| (0x20..0x7f).contains(&b)));
+            match text {
+                Some(text) => format!("0x{} ({text:?})", hex::encode(bytes)),
+                None => format!("0x{}", hex::encode(bytes)),
+            }
+        }
+        DynSolValue::CustomStruct { name, prop_names, tuple } => {
+            let fields: Vec<String> =
+                prop_names.iter().zip(tuple).map(|(field, v)| format!("{field} = {}", format_value(v))).collect();
+            format!("{name}({})", fields.join(", "))
+        }
         DynSolValue::Bytes(b) => format!("0x{}", hex::encode(b)),
         DynSolValue::String(s) => format!("{s:?}"),
         DynSolValue::Function(f) => f.to_string(),
@@ -263,7 +369,6 @@ pub fn format_value(value: &DynSolValue) -> String {
         DynSolValue::Tuple(items) => {
             format!("({})", items.iter().map(format_value).collect::<Vec<_>>().join(", "))
         }
-        _ => format!("{value:?}"),
     }
 }
 
@@ -313,6 +418,59 @@ mod tests {
         assert_eq!(call.signature, "transfer(address,uint256)");
         assert_eq!(call.args[0].value, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
         assert_eq!(call.args[1].value, "1000000000000000000 [1e18]");
+    }
+
+    #[test]
+    fn formats_structs_and_text_bytes() {
+        let referrer = alloy::primitives::B256::right_padding_from(b"ENS Labs Explorer");
+        let value = DynSolValue::CustomStruct {
+            name: "RenewData".into(),
+            prop_names: vec!["label".into(), "duration".into(), "referrer".into()],
+            tuple: vec![
+                DynSolValue::String("alice".into()),
+                DynSolValue::Uint(U256::from(345600), 64),
+                DynSolValue::FixedBytes(referrer, 32),
+            ],
+        };
+        assert_eq!(
+            format_value(&value),
+            format!(r#"RenewData(label = "alice", duration = 345600, referrer = {referrer} ("ENS Labs Explorer"))"#)
+        );
+        assert_eq!(format_value(&DynSolValue::FixedBytes(alloy::primitives::B256::repeat_byte(0xab), 32)), format!("0x{}", "ab".repeat(32)));
+    }
+
+    #[tokio::test]
+    async fn expands_multicall_items() {
+        let abi = alloy::json_abi::JsonAbi::parse([
+            "function multicall(bytes[] data) returns (bytes[])",
+            "function setText(bytes32 node, string key, string value)",
+        ])
+        .unwrap();
+        let contract = VerifiedContract { name: "PublicResolver".into(), abi, implementation: None };
+        let set_text = &contract.abi.function("setText").unwrap()[0];
+        let node = alloy::primitives::B256::repeat_byte(1);
+        let item = |key: &str, value: &str| {
+            let args = [DynSolValue::FixedBytes(node, 32), DynSolValue::String(key.into()), DynSolValue::String(value.into())];
+            DynSolValue::Bytes(set_text.abi_encode_input(&args).unwrap())
+        };
+        let multicall = &contract.abi.function("multicall").unwrap()[0];
+        let data = multicall
+            .abi_encode_input(&[DynSolValue::Array(vec![item("description", "example developer"), item("com.github", "alice")])])
+            .unwrap();
+
+        let call = SignatureDb::new(None, true).decode_call(&data, Some(&contract)).await.unwrap();
+        assert_eq!(
+            call.display(),
+            format!(
+                "multicall(\n  data = [\n    setText(\n      node = {node},\n      key = \"description\",\n      value = \"example developer\"\n    ),\n    setText(\n      node = {node},\n      key = \"com.github\",\n      value = \"alice\"\n    )\n  ]\n)"
+            )
+        );
+        assert_eq!(
+            call.inline(),
+            format!(
+                "multicall(data = [setText(node = {node}, key = \"description\", value = \"example developer\"), setText(node = {node}, key = \"com.github\", value = \"alice\")])"
+            )
+        );
     }
 
     #[test]
