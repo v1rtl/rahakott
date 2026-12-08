@@ -148,14 +148,16 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
 
 pub async fn unlock(paths: &Paths, target: &str) -> Result<()> {
     let password = password(&format!("Password for {target}"))?;
-    let addresses = client(paths)
-        .await?
+    let mut client = client(paths).await?;
+    let addresses = client
         .call("unlock", json!({ "target": target, "password": password }))
         .await
         .map_err(control)?;
     for address in addresses.as_array().into_iter().flatten() {
         println!("unlocked {}", address.as_str().unwrap_or_default());
     }
+    let address = client.call("select", json!({ "target": target })).await.map_err(control)?;
+    println!("selected {}", address.as_str().unwrap_or_default());
     Ok(())
 }
 
