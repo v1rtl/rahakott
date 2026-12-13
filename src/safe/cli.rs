@@ -198,7 +198,7 @@ fn parse_expiry(s: &str) -> Result<String, String> {
 }
 
 /// Seconds since the epoch as an RFC 3339 UTC time (Howard Hinnant's `civil_from_days`).
-fn rfc3339(secs: u64) -> String {
+pub fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rest = secs % 86_400;
     let z = days + 719_468;
