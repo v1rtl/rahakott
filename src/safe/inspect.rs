@@ -5,32 +5,19 @@
 use alloy::{
     primitives::{Address, B256, Bytes, Signature, U256, address},
     providers::DynProvider,
-    sol,
     sol_types::SolCall,
 };
 use serde::Serialize;
 
+use super::{
+    contracts::{IMultiSend, ISafe},
+    tx::{DELEGATECALL, SafeTx},
+};
 use crate::{
     daemon::Daemon,
     decode::{DecodedCall, contract_label},
     tx::{TokenAmount, eth, token_amount},
 };
-
-sol! {
-    #[sol(rpc)]
-    #[allow(clippy::too_many_arguments)]
-    interface ISafe {
-        function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures) external payable returns (bool success);
-        function nonce() external view returns (uint256);
-        function getThreshold() external view returns (uint256);
-        function getOwners() external view returns (address[]);
-        function getTransactionHash(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, uint256 _nonce) external view returns (bytes32);
-    }
-
-    interface IMultiSend {
-        function multiSend(bytes transactions) external payable;
-    }
-}
 
 /// Safe's own MultiSend deployments (safe-global/safe-deployments v1.3.0 canonical and EIP-155,
 /// v1.4.1, v1.5.0). Delegatecalling these is how a Safe batches calls.
@@ -44,8 +31,6 @@ const MULTI_SEND: [(Address, &str); 8] = [
     (address!("0x9641d764fc13c8B624c04430C7356C1C7C8102e2"), "MultiSendCallOnly"),
     (address!("0xA83c336B20401Af773B6219BA5027174338D1836"), "MultiSendCallOnly"),
 ];
-
-const DELEGATECALL: u8 = 1;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,7 +56,7 @@ pub struct SafeSignature {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SafeTx {
+pub struct SafeExec {
     pub nonce: Option<U256>,
     pub hash: Option<B256>,
     pub threshold: Option<u64>,
@@ -85,7 +70,7 @@ pub struct SafeTx {
 }
 
 /// Unpacks `input` when it's an `execTransaction` call to the Safe at `safe`.
-pub async fn inspect(d: &Daemon, provider: &DynProvider, chain_id: u64, safe: Address, input: &[u8]) -> Option<SafeTx> {
+pub async fn inspect(d: &Daemon, provider: &DynProvider, chain_id: u64, safe: Address, input: &[u8]) -> Option<SafeExec> {
     let exec = ISafe::execTransactionCall::abi_decode(input).ok()?;
     let contract = ISafe::new(safe, provider);
     let (nonce, threshold, owners) = (contract.nonce(), contract.getThreshold(), contract.getOwners());
@@ -110,8 +95,36 @@ pub async fn inspect(d: &Daemon, provider: &DynProvider, chain_id: u64, safe: Ad
             .ok(),
         None => None,
     };
+    let tx = SafeTx {
+        to: exec.to,
+        value: exec.value,
+        data: exec.data,
+        operation: exec.operation,
+        safeTxGas: exec.safeTxGas,
+        baseGas: exec.baseGas,
+        gasPrice: exec.gasPrice,
+        gasToken: exec.gasToken,
+        refundReceiver: exec.refundReceiver,
+        nonce: nonce.unwrap_or_default(),
+    };
+    let mut view = describe(d, provider, chain_id, &tx, threshold, owners.as_deref()).await;
+    view.nonce = nonce;
+    view.hash = hash;
+    view.signatures = parse_signatures(&exec.signatures, threshold, hash, owners.as_deref());
+    Some(view)
+}
 
-    let call = safe_call(d, provider, chain_id, exec.operation, exec.to, exec.value, exec.data).await;
+/// What a Safe transaction does, before anyone has signed it: the call, each call of a MultiSend
+/// batch, and any gas refund.
+pub async fn describe(
+    d: &Daemon,
+    provider: &DynProvider,
+    chain_id: u64,
+    tx: &SafeTx,
+    threshold: Option<u64>,
+    owners: Option<&[Address]>,
+) -> SafeExec {
+    let call = safe_call(d, provider, chain_id, tx.operation, tx.to, tx.value, tx.data.clone()).await;
     let multi_send = match MULTI_SEND.iter().find(|(a, _)| *a == call.to) {
         Some((_, name)) if call.operation == DELEGATECALL => {
             match IMultiSend::multiSendCall::abi_decode(&call.data).ok().and_then(|c| unpack_multi_send(&c.transactions)) {
@@ -127,10 +140,17 @@ pub async fn inspect(d: &Daemon, provider: &DynProvider, chain_id: u64, safe: Ad
         }
         _ => None,
     };
-    let refund = (!exec.gasPrice.is_zero()).then_some((exec.gasPrice, exec.gasToken, exec.refundReceiver));
-    let signatures = parse_signatures(&exec.signatures, threshold, hash, owners.as_deref());
-
-    Some(SafeTx { nonce, hash, threshold, owners: owners.map(|o| o.len()), call, multi_send, refund, signatures })
+    let refund = (!tx.gasPrice.is_zero()).then_some((tx.gasPrice, tx.gasToken, tx.refundReceiver));
+    SafeExec {
+        nonce: Some(tx.nonce),
+        hash: None,
+        threshold,
+        owners: owners.map(|o| o.len()),
+        call,
+        multi_send,
+        refund,
+        signatures: vec![],
+    }
 }
 
 async fn safe_call(
@@ -204,7 +224,7 @@ fn parse_signatures(signatures: &[u8], threshold: Option<u64>, hash: Option<B256
         .collect()
 }
 
-impl SafeTx {
+impl SafeExec {
     /// What the Safe will do, for the queue's one-line summary.
     pub fn summary(&self, symbol: &str) -> String {
         match &self.multi_send {

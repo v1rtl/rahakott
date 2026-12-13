@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 use alloy::{
     dyn_abi::TypedData,
-    primitives::{Address, Bytes, Signature},
+    primitives::{Address, Bytes, Signature, TxKind},
     rpc::types::TransactionRequest,
     transports::{RpcError as TransportRpcError, TransportError},
 };
@@ -20,7 +20,7 @@ use crate::{
     config::ChainConfig,
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
-    subscriptions, tx,
+    safe, subscriptions, tx,
 };
 
 pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
@@ -390,6 +390,15 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         Some(text) => details.push(("message".into(), text.clone())),
         None => details.push(("message (hex)".into(), message.to_string())),
     }
+    let payload = if d.safe(address).is_some() {
+        let raw = text.clone().map(Value::String).unwrap_or_else(|| json!(message));
+        let hash = alloy::primitives::eip191_hash_message(&message);
+        let prepared = safe::message::prepare(d, address, ctx.chain_id, hash, raw).await?;
+        details.extend(prepared.rows());
+        Payload::SafeMessage(Box::new(prepared))
+    } else {
+        Payload::Sign { address, message: message.clone() }
+    };
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
     let waiter = d.push(NewItem {
         kind: Kind::Sign,
@@ -400,7 +409,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         summary: format!("sign message: {preview}"),
         details,
         data: json!({ "message": message, "text": text }),
-        payload: Payload::Sign { address, message },
+        payload,
         dedupe: None,
     }).await;
     waiter.wait().await
@@ -456,6 +465,14 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         details.push(("domain hash".into(), typed.domain.separator().to_string()));
         details.push(("message hash".into(), message_hash.to_string()));
     }
+    let payload = if d.safe(address).is_some() {
+        let hash = typed.eip712_signing_hash().map_err(|e| RpcError::invalid_params(format!("invalid typed data: {e}")))?;
+        let prepared = safe::message::prepare(d, address, ctx.chain_id, hash, data.clone()).await?;
+        details.extend(prepared.rows());
+        Payload::SafeMessage(Box::new(prepared))
+    } else {
+        Payload::TypedData { address, data: Box::new(typed.clone()) }
+    };
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
 
     let waiter = d.push(NewItem {
@@ -471,7 +488,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         ),
         details,
         data,
-        payload: Payload::TypedData { address, data: Box::new(typed) },
+        payload,
         dedupe: None,
     }).await;
     waiter.wait().await
@@ -489,6 +506,12 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     check_account(d, ctx, from)?;
     let chain_id = req.chain_id.unwrap_or(ctx.chain_id);
     let send = method == "eth_sendTransaction";
+    if d.safe(from).is_some() {
+        if !send {
+            return Err(RpcError::new(-32601, "a Safe can't sign a raw transaction; send it with eth_sendTransaction"));
+        }
+        return safe_transaction(d, ctx, from, chain_id, req).await;
+    }
     let prepared = tx::prepare(d, req, chain_id, send, Default::default()).await?;
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
@@ -508,10 +531,42 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     waiter.wait().await
 }
 
+/// A transaction from a Safe: once approved, the dapp gets the hash of the transaction that
+/// executed it, or the Safe transaction hash while it waits for more owners (as Safe{Wallet}
+/// answers).
+async fn safe_transaction(d: &Arc<Daemon>, ctx: &Ctx, safe: Address, chain_id: u64, req: TransactionRequest) -> Result<Value, RpcError> {
+    let Some(TxKind::Call(to)) = req.to else {
+        return Err(RpcError::invalid_params("a Safe can't deploy contracts directly"));
+    };
+    let call = (to, req.value.unwrap_or_default(), req.input.input().cloned().unwrap_or_default(), safe::tx::CALL);
+    let prepared = safe::multisig::prepare(d, safe, chain_id, call, None, &ctx.origin).await?;
+    let mut details = prepared.details();
+    d.ens.annotate(d, chain_id, &mut details).await;
+    let waiter = d
+        .push(NewItem {
+            kind: Kind::SafeTx,
+            origin: ctx.origin.clone(),
+            method: "eth_sendTransaction".into(),
+            account: Some(safe),
+            chain_id,
+            summary: prepared.summary(),
+            details,
+            data: prepared.data(),
+            payload: Payload::SafeTx(Box::new(prepared)),
+            dedupe: None,
+        })
+        .await;
+    waiter.wait().await
+}
+
 async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {
     let param = param.ok_or_else(|| RpcError::invalid_params("missing params"))?;
     let account = d.accounts_for(&ctx.origin).first().copied();
-    let prepared = batch::prepare(d, &ctx.origin, account, param).await?;
+    let request = batch::parse(d, account, param).await?;
+    if d.safe(request.from).is_some() {
+        return safe_calls(d, ctx, request).await;
+    }
+    let prepared = batch::prepare(d, &ctx.origin, request).await?;
     let upgrade = matches!(prepared.mode, batch::Mode::Atomic { upgrade: true, .. });
     let mut details = prepared.details();
     d.ens.annotate(d, prepared.chain_id, &mut details).await;
@@ -531,6 +586,45 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
         Err(e) if upgrade && e.code == 4001 => Err(RpcError::new(5750, "the account upgrade needed for an atomic batch was rejected")),
         other => other,
     }
+}
+
+/// A batch from a Safe: one Safe transaction, tracked as a bundle until it's executed.
+async fn safe_calls(d: &Arc<Daemon>, ctx: &Ctx, request: batch::Request) -> Result<Value, RpcError> {
+    let calls: Vec<(Address, alloy::primitives::U256, Bytes)> = request.calls.iter().map(|c| (c.to, c.value, c.data.clone())).collect();
+    let call = safe::multisig::batch_call(d, request.chain_id, &calls).await?;
+    let prepared = safe::multisig::prepare(d, request.from, request.chain_id, call, None, &ctx.origin).await?;
+    let safe_tx_hash = prepared.hash;
+    let mut details = prepared.details();
+    d.ens.annotate(d, request.chain_id, &mut details).await;
+    let waiter = d
+        .push(NewItem {
+            kind: Kind::SafeTx,
+            origin: ctx.origin.clone(),
+            method: "wallet_sendCalls".into(),
+            account: Some(request.from),
+            chain_id: request.chain_id,
+            summary: prepared.summary(),
+            details,
+            data: prepared.data(),
+            payload: Payload::SafeTx(Box::new(prepared)),
+            dedupe: None,
+        })
+        .await;
+    let outcome = waiter.wait().await?;
+    let executed = serde_json::from_value::<alloy::primitives::B256>(outcome).ok().filter(|h| *h != safe_tx_hash);
+    d.bundles.lock().unwrap().insert(
+        request.id.clone(),
+        batch::Bundle {
+            origin: ctx.origin.clone(),
+            chain_id: request.chain_id,
+            atomic: true,
+            total: 1,
+            hashes: executed.into_iter().collect(),
+            error: None,
+            safe: Some((request.from, safe_tx_hash)),
+        },
+    );
+    Ok(json!({ "id": request.id }))
 }
 
 async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {

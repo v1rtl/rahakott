@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::{assets::Token, batch::PreparedBatch, config::ChainConfig, rpc::RpcError, tx::PreparedTx};
+use crate::{
+    assets::Token, batch::PreparedBatch, config::ChainConfig, rpc::RpcError, safe::{message::PreparedSafeMessage, multisig::PreparedSafeTx}, tx::PreparedTx,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +34,10 @@ pub enum Kind {
     AddToken,
     Calls,
     Extension,
+    /// A transaction a dapp sent from a Safe.
+    SafeTx,
+    /// A transaction in a Safe's own queue that a keystore owner can sign or execute.
+    SafeQueued,
 }
 
 /// What approving an item has to act on.
@@ -39,6 +45,8 @@ pub enum Kind {
 pub enum Payload {
     Transaction(Box<PreparedTx>),
     Calls(Box<PreparedBatch>),
+    SafeTx(Box<PreparedSafeTx>),
+    SafeMessage(Box<PreparedSafeMessage>),
     Sign { address: Address, message: Bytes },
     TypedData { address: Address, data: Box<TypedData> },
     Access { address: Address, origin: String },
@@ -146,7 +154,8 @@ impl Queue {
             chain,
             account_name,
             created_at: now,
-            expires_at: now + self.timeout.as_secs(),
+            // A Safe's queue has no caller to time out on; the sync removes what's done.
+            expires_at: if new.kind == Kind::SafeQueued { u64::MAX } else { now + self.timeout.as_secs() },
             summary: new.summary,
             details: new.details,
             data: new.data,
@@ -280,9 +289,10 @@ impl Drop for Waiter {
 
 /// Firefox unloads the Frame Companion's background page when idle, closing its socket long
 /// before anyone can approve it from the CLI. Its connect request stays queued until it expires;
-/// the next connection joins it through the dedupe key.
+/// the next connection joins it through the dedupe key. Transactions from a Safe's queue have no
+/// caller at all.
 fn outlives_caller(kind: Kind) -> bool {
-    kind == Kind::Extension
+    matches!(kind, Kind::Extension | Kind::SafeQueued)
 }
 
 pub fn now_secs() -> u64 {

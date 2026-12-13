@@ -1,0 +1,776 @@
+//! Signing for a Safe. A transaction a dapp sends from a Safe, or one waiting in the Safe's queue on
+//! the Transaction Service, is a queue item like any other. Approving it signs it with the Safe's
+//! owners among the keystore accounts, hands the signatures to the Transaction Service, and
+//! executes it once enough owners have signed: from a keystore account, which pays the gas, or
+//! through Safe's relay. A Safe that isn't deployed on the chain yet is deployed in the same go.
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use alloy::{
+    primitives::{Address, B256, Bytes, U256},
+    providers::Provider,
+    rpc::types::{TransactionRequest, state::StateOverridesBuilder},
+    sol_types::SolCall,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    account::{self, SafeAccount},
+    api::MultisigTx,
+    contracts::ISafe,
+    deploy::Deployer,
+    inspect::{self, SafeExec, SafeSignature},
+    tx::{self as safe_tx, CALL, SafeTx},
+};
+use crate::{
+    daemon::{ApproveParams, ControlError, Daemon},
+    queue::Payload,
+    rpc::RpcError,
+    tx,
+};
+
+/// The storage slot of a Safe's threshold (after the singleton, modules, owners and owner count).
+const THRESHOLD_SLOT: u64 = 4;
+
+/// Signatures for a Safe transaction kept by rahakott.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSafeTx {
+    pub chain_id: u64,
+    pub safe: Address,
+    pub tx: SafeTx,
+    pub signatures: BTreeMap<Address, Bytes>,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedSafeTx {
+    pub safe: Address,
+    pub label: String,
+    pub chain_id: u64,
+    pub chain_name: String,
+    pub symbol: String,
+    /// The Safe's version, which the relay asks for.
+    pub version: String,
+    pub tx: SafeTx,
+    pub hash: B256,
+    pub owners: Vec<Address>,
+    pub threshold: u64,
+    pub deployed: bool,
+    /// Valid owner signatures so far, from the Transaction Service, rahakott, or this approval.
+    pub signatures: BTreeMap<Address, Bytes>,
+    /// Whether the Transaction Service has it.
+    pub proposed: bool,
+    pub simulation: Option<String>,
+    pub view: SafeExec,
+    /// The dapp that sent it, or `safe` for one from the Safe's queue.
+    pub origin: String,
+}
+
+/// How a fully signed transaction is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Executor {
+    Account(Address),
+    Relay,
+}
+
+impl Executor {
+    pub fn parse(s: &str) -> Result<Self, ControlError> {
+        match s {
+            "relay" => Ok(Self::Relay),
+            s => s.parse().map(Self::Account).map_err(|_| ControlError::new(format!("execute with `relay` or an account address, not `{s}`"))),
+        }
+    }
+}
+
+/// Prepares a transaction from `safe` for the queue.
+pub async fn prepare(
+    d: &Daemon,
+    safe: Address,
+    chain_id: u64,
+    call: (Address, U256, Bytes, u8),
+    nonce: Option<U256>,
+    origin: &str,
+) -> Result<PreparedSafeTx, RpcError> {
+    let account = d.safe(safe).ok_or_else(|| RpcError::invalid_params(format!("{safe} isn't a known Safe")))?;
+    let (owners, threshold, on_chain_nonce, deployed) = state_on(d, &account, safe, chain_id).await?;
+    let nonce = match nonce {
+        Some(nonce) if nonce < on_chain_nonce => {
+            return Err(RpcError::invalid_params(format!("nonce {nonce} of {} is already used", account.label(safe))));
+        }
+        Some(nonce) => nonce,
+        None => recommended_nonce(d, safe, chain_id, on_chain_nonce, deployed).await,
+    };
+    let (to, value, data, operation) = call;
+    let tx = SafeTx::new(to, value, data, operation, nonce);
+    finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), BTreeMap::new(), false, origin).await
+}
+
+/// Prepares a transaction from the Safe's queue on the Transaction Service.
+pub async fn from_queued(d: &Daemon, safe: Address, chain_id: u64, queued: &MultisigTx) -> Result<PreparedSafeTx, RpcError> {
+    let account = d.safe(safe).ok_or_else(|| RpcError::invalid_params(format!("{safe} isn't a known Safe")))?;
+    let (owners, threshold, _, deployed) = state_on(d, &account, safe, chain_id).await?;
+    let signatures = queued.confirmations.iter().filter_map(|c| Some((c.owner, c.signature.clone()?))).collect();
+    let origin = "safe".to_owned();
+    finish(d, &account, safe, chain_id, queued.safe_tx(), (owners, threshold, deployed), signatures, true, &origin).await
+}
+
+/// Prepares a transaction rahakott holds the signatures of.
+pub async fn from_pending(d: &Daemon, pending: &PendingSafeTx) -> Result<PreparedSafeTx, RpcError> {
+    let account = d.safe(pending.safe).ok_or_else(|| RpcError::invalid_params(format!("{} isn't a known Safe", pending.safe)))?;
+    let (owners, threshold, _, deployed) = state_on(d, &account, pending.safe, pending.chain_id).await?;
+    finish(
+        d,
+        &account,
+        pending.safe,
+        pending.chain_id,
+        pending.tx.clone(),
+        (owners, threshold, deployed),
+        pending.signatures.clone(),
+        false,
+        &pending.origin,
+    )
+    .await
+}
+
+/// The Safe's owners, threshold and nonce on the chain, and whether it's deployed there.
+async fn state_on(d: &Daemon, account: &SafeAccount, safe: Address, chain_id: u64) -> Result<(Vec<Address>, u64, U256, bool), RpcError> {
+    let label = account.label(safe);
+    match account::read(d, chain_id, safe).await.map_err(RpcError::internal)? {
+        Some(on_chain) => {
+            let old = on_chain.version.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>() < vec![1, 3, 0];
+            if old {
+                return Err(RpcError::invalid_params(format!("{label} is Safe {}; rahakott signs for 1.3.0 and later", on_chain.version)));
+            }
+            Ok((on_chain.owners, on_chain.threshold, U256::from(on_chain.nonce), true))
+        }
+        None if account.config.is_some() && account.chains.contains_key(&chain_id) => {
+            Ok((account.owners.clone(), account.threshold, U256::ZERO, false))
+        }
+        None => {
+            let chains: Vec<String> = account.chains.keys().map(|id| d.chain_label(*id)).collect();
+            Err(RpcError::invalid_params(format!(
+                "{label} isn't on {}; it's on {}",
+                d.chain_label(chain_id),
+                chains.join(", ")
+            )))
+        }
+    }
+}
+
+/// The next free nonce, as Safe{Wallet} picks it: after the Safe's own, and after every
+/// transaction already queued for it.
+async fn recommended_nonce(d: &Daemon, safe: Address, chain_id: u64, on_chain: U256, deployed: bool) -> U256 {
+    let mut next = on_chain;
+    if deployed
+        && let Some(service) = d.safe_services.tx_service(chain_id)
+        && let Ok(queued) = service.queued(safe, on_chain).await
+        && let Some(last) = queued.iter().map(|t| t.nonce).max()
+    {
+        next = next.max(last + U256::from(1));
+    }
+    let state = d.state.lock().unwrap();
+    for pending in state.safe_txs.values().filter(|p| p.safe == safe && p.chain_id == chain_id) {
+        next = next.max(pending.tx.nonce + U256::from(1));
+    }
+    next
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish(
+    d: &Daemon,
+    account: &SafeAccount,
+    safe: Address,
+    chain_id: u64,
+    tx: SafeTx,
+    (owners, threshold, deployed): (Vec<Address>, u64, bool),
+    mut signatures: BTreeMap<Address, Bytes>,
+    mut proposed: bool,
+    origin: &str,
+) -> Result<PreparedSafeTx, RpcError> {
+    let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+    let provider = d.provider(chain_id)?;
+    let hash = tx.hash(chain_id, safe);
+    if deployed {
+        let on_chain = ISafe::new(safe, &provider)
+            .getTransactionHash(
+                tx.to,
+                tx.value,
+                tx.data.clone(),
+                tx.operation,
+                tx.safeTxGas,
+                tx.baseGas,
+                tx.gasPrice,
+                tx.gasToken,
+                tx.refundReceiver,
+                tx.nonce,
+            )
+            .call()
+            .await;
+        if let Ok(on_chain) = on_chain
+            && on_chain != hash
+        {
+            return Err(RpcError::internal(format!("the Safe hashes this transaction to {on_chain}, not {hash}")));
+        }
+    }
+    if !proposed
+        && deployed
+        && let Some(service) = d.safe_services.tx_service(chain_id)
+        && let Ok(known) = service.transaction(hash).await
+    {
+        proposed = true;
+        for c in known.confirmations {
+            if let Some(signature) = c.signature {
+                signatures.entry(c.owner).or_insert(signature);
+            }
+        }
+    }
+    if let Some(pending) = d.state.lock().unwrap().safe_txs.get(&hash) {
+        for (owner, signature) in &pending.signatures {
+            signatures.entry(*owner).or_insert(signature.clone());
+        }
+    }
+    signatures.retain(|owner, signature| owners.contains(owner) && safe_tx::signer(hash, signature) == Some(*owner));
+
+    let simulation = simulate(d, safe, chain_id, &tx, &owners, deployed).await;
+    let mut view = inspect::describe(d, &provider, chain_id, &tx, Some(threshold), Some(&owners)).await;
+    view.hash = Some(hash);
+    view.signatures = signatures.keys().map(|o| SafeSignature { signer: Some(*o), kind: "signature", owner: Some(true) }).collect();
+    let version = match deployed {
+        true => account::read(d, chain_id, safe).await.ok().flatten().map(|c| c.version).unwrap_or(account.version.clone()),
+        false => account.version.clone(),
+    };
+    Ok(PreparedSafeTx {
+        safe,
+        label: account.label(safe),
+        chain_id,
+        chain_name: chain.name.to_lowercase(),
+        symbol: chain.symbol,
+        version,
+        tx,
+        hash,
+        owners,
+        threshold,
+        deployed,
+        signatures,
+        proposed,
+        simulation,
+        view,
+        origin: origin.to_owned(),
+    })
+}
+
+/// Runs the transaction as the Safe would: `execTransaction` from an owner, with the threshold
+/// overridden to 1 and that owner's approval. It hides why the call reverted (GS013), so a failing
+/// call is also run on its own from the Safe for its revert reason. A Safe that isn't deployed
+/// only gets the call run on its own.
+async fn simulate(d: &Daemon, safe: Address, chain_id: u64, tx: &SafeTx, owners: &[Address], deployed: bool) -> Option<String> {
+    let provider = d.provider(chain_id).ok()?;
+    let contract = d.verified.contract(chain_id, tx.to).await;
+    let inner = TransactionRequest::default().from(safe).to(tx.to).value(tx.value).input(tx.data.clone().into());
+    let inner_failure = async || match provider.call(inner.clone()).await {
+        Err(err) => Some(tx::describe_failure(&d.sigs, contract.as_deref(), &err).await),
+        Ok(_) => None,
+    };
+    if !deployed {
+        return if tx.operation == CALL { inner_failure().await } else { None };
+    }
+    let owner = *owners.first()?;
+    let overrides = StateOverridesBuilder::default()
+        .with_state_diff(safe, [(B256::from(U256::from(THRESHOLD_SLOT)), B256::from(U256::from(1)))])
+        .build();
+    let exec = TransactionRequest::default().from(owner).to(safe).input(tx.exec_call(safe_tx::prevalidated(owner)).into());
+    match provider.call(exec).overrides_opt(Some(overrides)).await {
+        Ok(output) => match ISafe::execTransactionCall::abi_decode_returns(&output) {
+            Ok(true) => None,
+            _ => Some("the Safe reports the call failed".into()),
+        },
+        Err(err) => {
+            let reason = if tx.operation == CALL { inner_failure().await } else { None };
+            Some(match reason {
+                Some(reason) => reason,
+                None => tx::describe_failure(&d.sigs, None, &err).await,
+            })
+        }
+    }
+}
+
+impl PreparedSafeTx {
+    pub fn signed(&self) -> usize {
+        self.signatures.len()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut summary = if self.simulation.is_some() { "⚠ reverts · ".to_owned() } else { String::new() };
+        summary.push_str(&format!("{}/{} signed · ", self.signed(), self.threshold));
+        summary.push_str(&self.view.summary(&self.symbol));
+        summary
+    }
+
+    pub fn details(&self) -> Vec<(String, String)> {
+        let mut rows = vec![("chain".to_owned(), format!("{} ({})", self.chain_name, self.chain_id))];
+        if !self.deployed {
+            rows.push(("⚠ not deployed".into(), "executing it deploys the Safe on this chain first".into()));
+        }
+        rows.extend(self.view.rows(&self.symbol));
+        if self.proposed {
+            rows.push(("tx service".into(), "proposed".into()));
+        }
+        match &self.simulation {
+            Some(reason) => rows.push(("⚠ simulation".into(), reason.clone())),
+            None => rows.push(("simulation".into(), "ok".into())),
+        }
+        rows
+    }
+
+    pub fn data(&self) -> Value {
+        json!({
+            "safe": self.safe,
+            "safeTxHash": self.hash,
+            "tx": self.tx,
+            "owners": self.owners,
+            "threshold": self.threshold,
+            "deployed": self.deployed,
+            "signatures": self.signatures,
+            "proposed": self.proposed,
+            "simulation": self.simulation,
+            "view": self.view,
+        })
+    }
+
+    fn pending(&self) -> PendingSafeTx {
+        PendingSafeTx {
+            chain_id: self.chain_id,
+            safe: self.safe,
+            tx: self.tx.clone(),
+            signatures: self.signatures.clone(),
+            origin: self.origin.clone(),
+        }
+    }
+}
+
+/// The call a Safe makes for a batch: the call itself when there's one, else a delegatecall to
+/// MultiSendCallOnly, which makes every call from the Safe and can't delegatecall anything.
+pub async fn batch_call(d: &Daemon, chain_id: u64, calls: &[(Address, U256, Bytes)]) -> Result<(Address, U256, Bytes, u8), RpcError> {
+    if let [(to, value, data)] = calls {
+        return Ok((*to, *value, data.clone(), CALL));
+    }
+    let provider = d.provider(chain_id)?;
+    let mut multi_send = None;
+    for candidate in MULTI_SEND_CALL_ONLY {
+        if provider.get_code_at(candidate).await.is_ok_and(|code| !code.is_empty()) {
+            multi_send = Some(candidate);
+            break;
+        }
+    }
+    let multi_send = multi_send.ok_or_else(|| RpcError::new(5710, format!("Safe's MultiSendCallOnly isn't deployed on {}", d.chain_label(chain_id))))?;
+    let packed: Vec<(u8, Address, U256, Bytes)> = calls.iter().map(|(to, value, data)| (CALL, *to, *value, data.clone())).collect();
+    Ok((multi_send, U256::ZERO, safe_tx::multi_send(&packed), safe_tx::DELEGATECALL))
+}
+
+/// MultiSendCallOnly 1.4.1, then 1.3.0's for chains that only have that.
+const MULTI_SEND_CALL_ONLY: [Address; 2] = [
+    alloy::primitives::address!("0x9641d764fc13c8B624c04430C7356C1C7C8102e2"),
+    alloy::primitives::address!("0x40A2aCCbd92BCA938b02010E17A5b8929b49130D"),
+];
+
+/// Finds the transaction that executed a bundle sent from a Safe: rahakott's own execution, or
+/// the one the Transaction Service saw.
+pub async fn settle_bundle(d: &Daemon, id: &str) {
+    let Some((chain_id, (safe, hash))) = d
+        .bundles
+        .lock()
+        .unwrap()
+        .get(id)
+        .filter(|b| b.hashes.is_empty())
+        .and_then(|b| Some((b.chain_id, b.safe?)))
+    else {
+        return;
+    };
+    let mut executed = d.safe_executions.lock().unwrap().get(&hash).copied();
+    if executed.is_none()
+        && let Some(service) = d.safe_services.tx_service(chain_id)
+        && let Ok(tx) = service.transaction(hash).await
+        && tx.safe == safe
+        && tx.is_executed
+    {
+        executed = tx.transaction_hash;
+    }
+    if let Some(executed) = executed
+        && let Some(bundle) = d.bundles.lock().unwrap().get_mut(id)
+    {
+        bundle.hashes = vec![executed];
+    }
+}
+
+impl Daemon {
+    /// Queues a transaction from a Safe made on the command line, approved like a dapp's. It
+    /// stays queued until it's approved, rejected or expires, with nobody else waiting on it.
+    pub async fn safe_propose(
+        self: &Arc<Self>,
+        target: &str,
+        chain_id: u64,
+        call: (Address, U256, Bytes, u8),
+        nonce: Option<U256>,
+        method: &str,
+    ) -> Result<Value, ControlError> {
+        let (safe, _) = self.resolve_safe(target)?;
+        let prepared = prepare(self, safe, chain_id, call, nonce, "rahakott").await?;
+        let hash = prepared.hash;
+        let mut details = prepared.details();
+        self.ens.annotate(self, chain_id, &mut details).await;
+        let waiter = self
+            .push(crate::queue::NewItem {
+                kind: crate::queue::Kind::SafeTx,
+                origin: "rahakott".into(),
+                method: method.into(),
+                account: Some(safe),
+                chain_id,
+                summary: prepared.summary(),
+                details,
+                data: prepared.data(),
+                payload: Payload::SafeTx(Box::new(prepared)),
+                dedupe: Some(format!("safe-propose:{hash}")),
+            })
+            .await;
+        let id = waiter.id;
+        tokio::spawn(waiter.wait());
+        Ok(json!({ "id": id, "safeTxHash": hash }))
+    }
+}
+
+/// Local owners who haven't signed, as many as are still needed: unlocked keys first, then
+/// Ledgers, then locked keys.
+pub(super) fn default_signers(d: &Daemon, owners: &[Address], signatures: &BTreeMap<Address, Bytes>, threshold: u64) -> Vec<Address> {
+    let keyring = d.keyring.lock().unwrap();
+    let mut local: Vec<Address> = owners.iter().copied().filter(|o| keyring.contains(*o) && !signatures.contains_key(o)).collect();
+    local.sort_by_key(|o| match (keyring.needs_password(*o), keyring.ledger(*o).is_some()) {
+        (false, false) => 0,
+        (_, true) => 1,
+        _ => 2,
+    });
+    local.truncate((threshold as usize).saturating_sub(signatures.len()));
+    local
+}
+
+type Approval = Result<(Value, Value), (ControlError, Option<Payload>)>;
+
+pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedSafeTx) -> Approval {
+    if params.dry_run {
+        return Ok((Value::Null, preview(d, &ptx).await));
+    }
+    let keep = |p: &PreparedSafeTx| Some(Payload::SafeTx(Box::new(p.clone())));
+    let err = |message: String, p: &PreparedSafeTx| (ControlError::new(message), keep(p));
+
+    let signers = match &params.signers {
+        Some(signers) => signers.clone(),
+        None => default_signers(d, &ptx.owners, &ptx.signatures, ptx.threshold),
+    };
+    let mut signed = vec![];
+    for owner in signers {
+        if !ptx.owners.contains(&owner) {
+            return Err(err(format!("{owner} isn't an owner of {}", ptx.label), &ptx));
+        }
+        if ptx.signatures.contains_key(&owner) {
+            continue;
+        }
+        let password = params.passwords.get(&owner).cloned().or_else(|| params.password.clone());
+        let signer = match d.signer(owner, password).await {
+            Ok(signer) => signer,
+            Err(e) => return Err((e, keep(&ptx))),
+        };
+        let signature = match signer.sign_typed_data(&ptx.tx.typed_data(ptx.chain_id, ptx.safe)).await {
+            Ok(signature) => Bytes::from(signature.as_bytes().to_vec()),
+            Err(e) => return Err(err(format!("signing as {owner} failed: {e}"), &ptx)),
+        };
+        if safe_tx::signer(ptx.hash, &signature) != Some(owner) {
+            return Err(err(format!("{owner}'s signature doesn't recover to it"), &ptx));
+        }
+        ptx.signatures.insert(owner, signature);
+        signed.push(owner);
+    }
+    if !signed.is_empty() {
+        d.state.lock().unwrap().safe_txs.insert(ptx.hash, ptx.pending());
+        d.save_state();
+    }
+
+    let executor = match params.execute.as_deref() {
+        Some(e) => match Executor::parse(e) {
+            Ok(e) => Some(e),
+            Err(e) => return Err((e, keep(&ptx))),
+        },
+        None => None,
+    };
+    let mut notes = vec![];
+    if !signed.is_empty()
+        && ptx.deployed
+        && let Some(service) = d.safe_services.tx_service(ptx.chain_id)
+    {
+        match share(&service, &mut ptx, &signed).await {
+            Ok(()) => {}
+            Err(e) if executor.is_some() => notes.push(format!("the Safe Transaction Service refused the signatures: {e}")),
+            Err(e) => return Err(err(format!("signed, but the Safe Transaction Service refused it: {e}"), &ptx)),
+        }
+    }
+
+    let Some(executor) = executor else {
+        return Ok((
+            json!(ptx.hash),
+            json!({
+                "safeTxHash": ptx.hash,
+                "signed": signed,
+                "signatures": ptx.signed(),
+                "threshold": ptx.threshold,
+                "proposed": ptx.proposed,
+                "notes": notes,
+            }),
+        ));
+    };
+    let result = match executor {
+        Executor::Account(from) => execute_from(d, params, &mut ptx, from).await,
+        Executor::Relay => execute_relay(d, &mut ptx).await,
+    };
+    match result {
+        Ok(hash) => {
+            d.state.lock().unwrap().safe_txs.remove(&ptx.hash);
+            d.save_state();
+            d.safe_executions.lock().unwrap().insert(ptx.hash, hash);
+            tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %hash, "safe transaction executed");
+            Ok((
+                json!(hash),
+                json!({
+                    "safeTxHash": ptx.hash,
+                    "signed": signed,
+                    "hash": hash,
+                    "chainId": ptx.chain_id,
+                    "relayed": executor == Executor::Relay,
+                    "notes": notes,
+                }),
+            ))
+        }
+        Err(e) => Err(err(e, &ptx)),
+    }
+}
+
+/// Proposes the transaction with the first new signature and adds the rest as confirmations.
+async fn share(service: &super::api::TxService<'_>, ptx: &mut PreparedSafeTx, signed: &[Address]) -> Result<(), String> {
+    for owner in signed {
+        let signature = &ptx.signatures[owner];
+        if ptx.proposed {
+            service.confirm(ptx.hash, signature).await?;
+        } else {
+            service.propose(ptx.safe, &ptx.tx, ptx.hash, *owner, signature, &format!("rahakott ({})", ptx.origin)).await?;
+            ptx.proposed = true;
+        }
+    }
+    Ok(())
+}
+
+/// Signatures for `execTransaction` sent by `sender`: an owner who hasn't signed approves by
+/// sending it, when that's still needed and it calls the Safe directly.
+fn exec_signatures(ptx: &PreparedSafeTx, sender: Option<Address>) -> Result<Bytes, String> {
+    let mut signatures = ptx.signatures.clone();
+    if let Some(sender) = sender
+        && signatures.len() < ptx.threshold as usize
+        && ptx.owners.contains(&sender)
+    {
+        signatures.entry(sender).or_insert_with(|| safe_tx::prevalidated(sender));
+    }
+    if signatures.len() < ptx.threshold as usize {
+        let missing = ptx.threshold as usize - signatures.len();
+        return Err(format!(
+            "{} has {} of {} signatures; {missing} more owner{} must sign first",
+            ptx.label,
+            ptx.signed(),
+            ptx.threshold,
+            if missing == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(safe_tx::pack(&signatures))
+}
+
+async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut PreparedSafeTx, from: Address) -> Result<B256, String> {
+    if !d.keyring.lock().unwrap().contains(from) {
+        return Err(format!("{from} isn't in any known keystore"));
+    }
+    if !ptx.deployed {
+        let config = d.safe(ptx.safe).and_then(|s| s.config).ok_or("rahakott doesn't know this Safe's setup to deploy it")?;
+        match config.deployer {
+            Deployer::Factory => {
+                // One transaction: MultiSendCallOnly calls the factory, then the new Safe. It's the
+                // sender of both, so every owner's signature has to be there already.
+                let signatures = exec_signatures(ptx, None)?;
+                let (factory, deploy) = config.deploy_call();
+                let batch = safe_tx::multi_send(&[
+                    (CALL, factory, U256::ZERO, deploy),
+                    (CALL, ptx.safe, U256::ZERO, ptx.tx.exec_call(signatures)),
+                ]);
+                let hash = send(d, params, from, ptx.chain_id, config.version.deployment().multi_send_call_only, batch).await?;
+                d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
+                return Ok(hash);
+            }
+            Deployer::Createx { deployer } => {
+                if from != deployer {
+                    return Err(format!("only {deployer} can deploy this Safe; execute from it"));
+                }
+                exec_signatures(ptx, Some(from))?;
+                let (to, data) = config.deploy_call();
+                let hash = send(d, params, from, ptx.chain_id, to, data).await?;
+                d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
+                if account::read(d, ptx.chain_id, ptx.safe).await.ok().flatten().is_none() {
+                    return Err(format!("the deployment {hash} didn't create the Safe"));
+                }
+                ptx.deployed = true;
+            }
+        }
+    }
+    let signatures = exec_signatures(ptx, Some(from))?;
+    send(d, params, from, ptx.chain_id, ptx.safe, ptx.tx.exec_call(signatures)).await
+}
+
+/// Prepares, signs and sends a transaction from a keystore account, with the approval's fee edits.
+async fn send(d: &Daemon, params: &ApproveParams, from: Address, chain_id: u64, to: Address, data: Bytes) -> Result<B256, String> {
+    let request = TransactionRequest::default().from(from).to(to).input(data.into());
+    let prepared = tx::prepare(d, request, chain_id, true, Default::default()).await.map_err(|e| e.message)?;
+    let (prepared, _) = params.overrides.apply(&prepared)?;
+    if let Some(reason) = &prepared.simulation
+        && !params.force
+    {
+        return Err(format!("sending it fails to simulate ({reason}); approve with --force to send anyway"));
+    }
+    let password = params.passwords.get(&from).cloned().or_else(|| params.password.clone());
+    let signer = d.signer(from, password).await.map_err(|e| e.message)?;
+    let raw = tx::sign(&prepared, signer).await?;
+    let provider = d.provider(chain_id).map_err(|e| e.message)?;
+    let pending = provider
+        .send_raw_transaction(&raw)
+        .await
+        .map_err(|e| format!("broadcast failed: {}", RpcError::from_transport(e).message))?;
+    tracing::info!(hash = %pending.tx_hash(), "transaction sent");
+    Ok(*pending.tx_hash())
+}
+
+async fn execute_relay(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<B256, String> {
+    let relay = d.safe_services.relay(ptx.chain_id).ok_or("Safe's services are off")?;
+    let relayer = relay.relayer().await?.ok_or_else(|| format!("Safe doesn't relay on {}", ptx.chain_name))?;
+    let signatures = exec_signatures(ptx, None)?;
+    let just_deployed = !ptx.deployed;
+    if !ptx.deployed {
+        let config = d.safe(ptx.safe).and_then(|s| s.config).ok_or("rahakott doesn't know this Safe's setup to deploy it")?;
+        if config.deployer != Deployer::Factory || !relayer.safe_creation_sponsored {
+            return Err(format!("Safe doesn't sponsor deploying this Safe on {}; execute from an account", ptx.chain_name));
+        }
+        let (to, data) = config.deploy_call();
+        let task = relay.relay(to, &data, config.version.as_str(), None).await?;
+        let hash = relay.wait(&task).await?;
+        d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
+        ptx.deployed = true;
+    }
+    if !relayer.free() {
+        return Err(format!("Safe doesn't relay transactions for free on {}", ptx.chain_name));
+    }
+    let data = ptx.tx.exec_call(signatures);
+    // The relay looks the Safe up on the Transaction Service, which takes a moment to index a new one.
+    let mut attempts = if just_deployed { 6 } else { 1 };
+    let task = loop {
+        attempts -= 1;
+        match relay.relay(ptx.safe, &data, &ptx.version, Some(ptx.hash)).await {
+            Ok(task) => break task,
+            Err(e) if attempts == 0 => return Err(e),
+            Err(e) => {
+                tracing::debug!(error = e, "relay refused a new Safe, retrying");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+    };
+    relay.wait(&task).await
+}
+
+/// The dry run: the transaction, who has signed, which keystore owners can, and how it can be
+/// executed.
+async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
+    let signers = default_signers(d, &ptx.owners, &ptx.signatures, ptx.threshold);
+    let local: Vec<Value> = {
+        let keyring = d.keyring.lock().unwrap();
+        ptx.owners
+            .iter()
+            .filter(|o| keyring.contains(**o))
+            .map(|o| {
+                json!({
+                    "address": o,
+                    "signed": ptx.signatures.contains_key(o),
+                    "needsPassword": keyring.needs_password(*o),
+                    "ledger": keyring.ledger(*o).is_some(),
+                })
+            })
+            .collect()
+    };
+    let config = d.safe(ptx.safe).and_then(|s| s.config);
+    let createx_deployer = match config.as_ref().map(|c| c.deployer) {
+        Some(Deployer::Createx { deployer }) if !ptx.deployed => Some(deployer),
+        _ => None,
+    };
+    // Who can pay for executing it: the CreateX deployer when it has to deploy, else the local
+    // owners, signers first, with a balance.
+    let candidates: Vec<Address> = match createx_deployer {
+        Some(deployer) => vec![deployer],
+        None => {
+            let mut c = signers.clone();
+            c.extend(local.iter().filter_map(|l| l["address"].as_str()?.parse::<Address>().ok()).filter(|a| !signers.contains(a)));
+            c
+        }
+    };
+    let mut executors = vec![];
+    if let Ok(provider) = d.provider(ptx.chain_id) {
+        for candidate in candidates {
+            let needs_password = d.keyring.lock().unwrap().needs_password(candidate);
+            if let Ok(balance) = provider.get_balance(candidate).await {
+                executors.push(json!({
+                    "address": candidate,
+                    "balance": format!("{} {}", tx::eth(balance), ptx.symbol),
+                    "funded": !balance.is_zero(),
+                    "needsPassword": needs_password,
+                }));
+            }
+        }
+    }
+    let mut relay = Value::Null;
+    if let Some(r) = d.safe_services.relay(ptx.chain_id)
+        && let Ok(Some(relayer)) = r.relayer().await
+    {
+        let creation = ptx.deployed || (relayer.safe_creation_sponsored && matches!(config.as_ref().map(|c| c.deployer), Some(Deployer::Factory)));
+        if relayer.free() && creation {
+            relay = match r.remaining(ptx.safe).await {
+                Ok(left) => json!({ "remaining": left.remaining, "limit": left.limit }),
+                Err(_) => json!({}),
+            };
+        }
+    }
+    let mut details = ptx.details();
+    d.ens.annotate(d, ptx.chain_id, &mut details).await;
+    let mut warnings = vec![];
+    if let Some(reason) = &ptx.simulation {
+        warnings.push(format!("simulation failed: {reason}"));
+    }
+    json!({
+        "details": details,
+        "changes": [],
+        "warnings": warnings,
+        "simulationFailed": ptx.simulation.is_some(),
+        "needsPassword": false,
+        "safe": {
+            "address": ptx.safe,
+            "safeTxHash": ptx.hash,
+            "threshold": ptx.threshold,
+            "signed": ptx.signatures.keys().collect::<Vec<_>>(),
+            "local": local,
+            "signers": signers,
+            "enough": ptx.signed() + signers.len() >= ptx.threshold as usize,
+            "executors": executors,
+            "relay": relay,
+            "deployed": ptx.deployed,
+            "service": ptx.deployed && d.safe_services.tx_service(ptx.chain_id).is_some(),
+        },
+    })
+}

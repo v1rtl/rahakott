@@ -89,6 +89,8 @@ pub struct Bundle {
     pub hashes: Vec<B256>,
     /// Why the batch stopped before every call was sent.
     pub error: Option<String>,
+    /// The Safe and Safe transaction hash of a batch sent from a Safe, until it's executed.
+    pub safe: Option<(Address, B256)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +133,17 @@ fn check_capabilities(caps: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Validates a `wallet_sendCalls` request and prepares it for the queue.
-pub async fn prepare(
-    d: &Arc<Daemon>,
-    origin: &str,
-    account: Option<Address>,
-    p: &Value,
-) -> Result<PreparedBatch, RpcError> {
+/// A validated `wallet_sendCalls` request.
+pub struct Request {
+    pub id: String,
+    pub chain_id: u64,
+    pub from: Address,
+    pub calls: Vec<BatchCall>,
+    pub atomic_required: bool,
+}
+
+/// Validates a `wallet_sendCalls` request and decodes its calls.
+pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Result<Request, RpcError> {
     let chain_id = p["chainId"]
         .as_str()
         .and_then(|c| u64::from_str_radix(c.strip_prefix("0x")?, 16).ok())
@@ -186,10 +192,14 @@ pub async fn prepare(
         let decoded = decode(d, chain_id, to, &data).await;
         calls.push(BatchCall { to, value, data, decoded });
     }
+    Ok(Request { id, chain_id, from, calls, atomic_required: p["atomicRequired"].as_bool().unwrap_or(false) })
+}
 
+/// Prepares a request from an account (not a Safe) for the queue.
+pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<PreparedBatch, RpcError> {
+    let Request { id, chain_id, from, calls, atomic_required } = request;
     let provider = d.provider(chain_id)?;
     let executors = &d.config.batch_executors;
-    let atomic_required = p["atomicRequired"].as_bool().unwrap_or(false);
     let mode = match (delegation(&provider, from).await?, atomic_required) {
         (Delegation::To(delegate), _) if executors.contains(&delegate) => Mode::Atomic { executor: delegate, upgrade: false },
         (Delegation::None, true) if !executors.is_empty() => Mode::Atomic { executor: executors[0], upgrade: true },
@@ -332,7 +342,7 @@ pub async fn submit(
             let hash = *provider.send_raw_transaction(&raw).await.map_err(|e| format!("broadcast failed: {e}"))?.tx_hash();
             d.bundles.lock().unwrap().insert(
                 batch.id.clone(),
-                Bundle { origin: batch.origin, chain_id: batch.chain_id, atomic: true, total: 1, hashes: vec![hash], error: None },
+                Bundle { origin: batch.origin, chain_id: batch.chain_id, atomic: true, total: 1, hashes: vec![hash], error: None, safe: None },
             );
             Ok(json!({ "bundle": batch.id, "hashes": [hash] }))
         }
@@ -346,6 +356,7 @@ pub async fn submit(
                     total: batch.calls.len(),
                     hashes: vec![],
                     error: None,
+                    safe: None,
                 },
             );
             let id = batch.id.clone();
@@ -434,6 +445,7 @@ async fn wait_for_receipt(provider: &DynProvider, hash: B256) {
 
 /// `wallet_getCallsStatus`.
 pub async fn status(d: &Daemon, origin: &str, id: &str) -> Result<Value, RpcError> {
+    crate::safe::multisig::settle_bundle(d, id).await;
     let bundle = d
         .bundles
         .lock()
@@ -490,6 +502,13 @@ pub async fn status(d: &Daemon, origin: &str, id: &str) -> Result<Value, RpcErro
 pub async fn capabilities(d: &Daemon, account: Address, chains: Option<Vec<u64>>) -> Value {
     let chains = chains.unwrap_or_else(|| d.chains().into_iter().map(|(id, _)| id).collect());
     let mut out = serde_json::Map::new();
+    // A Safe batches through MultiSendCallOnly, atomically, on every chain it's on.
+    if let Some(safe) = d.safe(account) {
+        for chain_id in chains.into_iter().filter(|id| safe.chains.contains_key(id)) {
+            out.insert(format!("{chain_id:#x}"), json!({ "atomic": { "status": "supported" } }));
+        }
+        return Value::Object(out);
+    }
     for chain_id in chains {
         let Ok(provider) = d.provider(chain_id) else { continue };
         let status = match delegation(&provider, account).await {

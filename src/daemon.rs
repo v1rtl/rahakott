@@ -25,8 +25,10 @@ use crate::{
     ledger::{self, LedgerAccount, LedgerProxy},
     queue::{NewItem, Payload, Queue, Waiter},
     rpc::{self, RpcError},
+    safe,
     signer::WalletSigner,
     state::{OriginState, State},
+    tokenlist,
     tx::{self, FeeOverrides, eth},
 };
 
@@ -49,6 +51,8 @@ pub struct ControlError {
 
 impl ControlError {
     pub const LOCKED: i64 = -32001;
+    /// Approved here, but waiting for other owners of a Safe to sign elsewhere.
+    pub const PENDING: i64 = -32002;
 
     pub fn new(message: impl Into<String>) -> Self {
         Self { code: -32000, message: message.into() }
@@ -85,6 +89,16 @@ pub struct ApproveParams {
     /// Sign even though simulation failed.
     #[serde(default)]
     pub force: bool,
+    /// Safe transactions: the owners who sign (by default the keystore owners still needed).
+    #[serde(default)]
+    pub signers: Option<Vec<Address>>,
+    /// Passwords of locked accounts, for approvals that use more than one.
+    #[serde(default)]
+    pub passwords: HashMap<Address, String>,
+    /// Safe transactions: execute once enough owners have signed, from this account or with
+    /// `relay`. Without it, the signatures are only collected.
+    #[serde(default)]
+    pub execute: Option<String>,
 }
 
 pub struct Daemon {
@@ -101,6 +115,14 @@ pub struct Daemon {
     pub events: broadcast::Sender<WalletEvent>,
     /// Wakes the balance tracker early (token added, account switched).
     pub assets_refresh: tokio::sync::Notify,
+    pub token_list: Mutex<Arc<tokenlist::Tokens>>,
+    pub safe_services: safe::api::Services,
+    /// Wakes the Safe queue sync early (a Safe transaction was signed or executed).
+    pub safe_refresh: tokio::sync::Notify,
+    /// Safe transactions rejected from the queue, which the sync doesn't offer again.
+    pub safe_dismissed: Mutex<std::collections::HashSet<alloy::primitives::B256>>,
+    /// Transactions that executed Safe transactions approved here, by Safe transaction hash.
+    pub safe_executions: Mutex<HashMap<alloy::primitives::B256, alloy::primitives::B256>>,
     providers: Mutex<HashMap<u64, DynProvider>>,
     ws_providers: tokio::sync::Mutex<HashMap<u64, DynProvider>>,
 }
@@ -124,6 +146,11 @@ impl Daemon {
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,
             assets_refresh: Default::default(),
+            token_list: Mutex::new(Arc::new(tokenlist::load(&paths.token_list))),
+            safe_services: safe::api::Services::new(config.safe_api_key(), config.safe_services && !config.offline),
+            safe_refresh: Default::default(),
+            safe_dismissed: Mutex::default(),
+            safe_executions: Mutex::default(),
             providers: Mutex::default(),
             ws_providers: Default::default(),
             config,
@@ -201,6 +228,9 @@ impl Daemon {
         // Some public RPCs (XDC's) turn away requests without a user agent.
         let http = alloy::transports::http::reqwest::Client::builder()
             .user_agent(concat!("rahakott/", env!("CARGO_PKG_VERSION")))
+            // Concurrent reads open several connections; keeping them all would hold a few
+            // hundred sockets across the chains.
+            .pool_max_idle_per_host(1)
             .build()
             .map_err(|e| RpcError::internal(e.to_string()))?;
         let client = alloy::rpc::client::ClientBuilder::default().http_with_client(http, url);
@@ -292,7 +322,19 @@ impl Daemon {
     pub fn account_views(&self) -> Vec<AccountView> {
         self.rescan();
         let selected = self.selected();
-        self.keyring.lock().unwrap().views(selected)
+        let mut views = self.keyring.lock().unwrap().views(selected);
+        for (address, safe) in self.safes() {
+            views.push(AccountView {
+                address: Some(address),
+                unit: safe.label(address),
+                source: "safe",
+                index: None,
+                unlocked: false,
+                selected: Some(address) == selected,
+                threshold: Some(format!("{} of {}", safe.threshold, safe.owners.len())),
+            });
+        }
+        views
     }
 
     pub async fn unlock(&self, target: &str, password: String) -> Result<Value, ControlError> {
@@ -320,14 +362,15 @@ impl Daemon {
 
     pub fn select(&self, target: &str) -> Result<Address, ControlError> {
         self.rescan();
-        let address = match target.parse::<Address>() {
-            Ok(address) => {
+        let address = match (self.resolve_safe(target).ok(), target.parse::<Address>()) {
+            (Some((address, _)), _) => address,
+            (None, Ok(address)) => {
                 if !self.keyring.lock().unwrap().contains(address) {
                     return Err(ControlError::new(format!("{address} isn't in any known keystore")));
                 }
                 address
             }
-            Err(_) => {
+            (None, Err(_)) => {
                 let unit = self.keyring.lock().unwrap().resolve(target)?;
                 match &unit {
                     Unit::Foundry(k) => k.address.ok_or_else(|| {
@@ -366,18 +409,23 @@ impl Daemon {
         if rpc::invalid_origin(&origin) {
             return Err(ControlError::new(format!("{origin} isn't a valid origin")));
         }
-        let chain_id = match chain.parse::<u64>() {
-            Ok(id) if self.chain(id).is_some() => id,
-            Ok(id) => return Err(RpcError::unknown_chain(id).into()),
+        let chain_id = self.resolve_chain(chain)?;
+        self.set_origin_chain(&origin, chain_id);
+        Ok((origin, chain_id))
+    }
+
+    /// A chain given by ID or name, e.g. `8453` or `base`.
+    pub fn resolve_chain(&self, chain: &str) -> Result<u64, ControlError> {
+        match chain.parse::<u64>() {
+            Ok(id) if self.chain(id).is_some() => Ok(id),
+            Ok(id) => Err(RpcError::unknown_chain(id).into()),
             Err(_) => self
                 .chains()
                 .into_iter()
                 .find(|(_, c)| chain_key(&c.name) == chain_key(chain))
                 .map(|(id, _)| id)
-                .ok_or_else(|| ControlError::new(format!("no chain is named {chain}")))?,
-        };
-        self.set_origin_chain(&origin, chain_id);
-        Ok((origin, chain_id))
+                .ok_or_else(|| ControlError::new(format!("no chain is named {chain}"))),
+        }
     }
 
     fn grant(&self, account: Address, origin: &str) {
@@ -392,7 +440,7 @@ impl Daemon {
 
     /// The signer for an account: its Ledger, the unlocked key, or a one-off decrypt with
     /// `password`.
-    async fn signer(&self, address: Address, password: Option<String>) -> Result<WalletSigner, ControlError> {
+    pub(crate) async fn signer(&self, address: Address, password: Option<String>) -> Result<WalletSigner, ControlError> {
         {
             let keyring = self.keyring.lock().unwrap();
             if let Some(account) = keyring.ledger(address) {
@@ -584,6 +632,11 @@ impl Daemon {
     // ---- queue ----
 
     pub fn reject(&self, id: u64) -> bool {
+        if let Some((item, Payload::SafeTx(ptx))) = self.queue.get(id)
+            && item.kind == crate::queue::Kind::SafeQueued
+        {
+            self.safe_dismissed.lock().unwrap().insert(ptx.hash);
+        }
         self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected")
     }
 
@@ -604,9 +657,16 @@ impl Daemon {
             match &result {
                 Ok((value, _)) => {
                     self.queue.resolve(item.id, Ok(value.clone()), "approved");
+                    if matches!(item.kind, crate::queue::Kind::SafeTx | crate::queue::Kind::SafeQueued) {
+                        self.safe_refresh.notify_one();
+                    }
                 }
                 Err((err, payload)) => {
-                    let note = (err.code != ControlError::LOCKED).then(|| format!("approval failed: {}", err.message));
+                    let note = match err.code {
+                        ControlError::LOCKED => None,
+                        ControlError::PENDING => Some(err.message.clone()),
+                        _ => Some(format!("approval failed: {}", err.message)),
+                    };
                     self.queue.release(item.id, note, payload.clone());
                 }
             }
@@ -621,13 +681,21 @@ impl Daemon {
         params: &ApproveParams,
         payload: Payload,
     ) -> Result<(Value, Value), (ControlError, Option<Payload>)> {
-        if !params.overrides.is_empty() && !matches!(payload, Payload::Transaction(_) | Payload::Calls(_)) {
+        if !params.overrides.is_empty() && !matches!(payload, Payload::Transaction(_) | Payload::Calls(_) | Payload::SafeTx(_)) {
             return Err((ControlError::new("fee flags only apply to transactions"), None));
+        }
+        if params.signers.is_some() && !matches!(payload, Payload::SafeTx(_) | Payload::SafeMessage(_)) {
+            return Err((ControlError::new("signers only apply to Safe transactions and messages"), None));
+        }
+        if params.execute.is_some() && !matches!(payload, Payload::SafeTx(_)) {
+            return Err((ControlError::new("executing only applies to Safe transactions"), None));
         }
         let err = |e: ControlError| (e, None);
         match payload {
             Payload::Transaction(tx) => self.approve_tx(params, *tx).await,
             Payload::Calls(batch) => self.approve_batch(params, *batch).await,
+            Payload::SafeTx(ptx) => safe::multisig::approve(self, params, *ptx).await,
+            Payload::SafeMessage(pm) => safe::message::approve(self, params, *pm).await,
             Payload::Sign { address, message } => {
                 let needs_password = self.keyring.lock().unwrap().needs_password(address);
                 if params.dry_run {
