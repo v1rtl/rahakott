@@ -8,6 +8,7 @@ use alloy::{
     primitives::{Address, Bytes, TxKind, U256, utils::format_units},
     providers::{DynProvider, Provider},
     rpc::types::{TransactionRequest, state::StateOverride},
+    sol_types::SolCall,
     transports::TransportError,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use crate::{
     verified::VerifiedContract,
     privacypools::{self, PoolCall},
     rpc::RpcError,
-    safe::{self, SafeExec},
+    safe::{self, SafeExec, contracts::ISafe},
     signer::WalletSigner,
 };
 
@@ -42,56 +43,87 @@ pub struct TokenAmount {
     pub amount: String,
 }
 
-/// What a call's data does, read by every decoder: the function, an ERC20 amount, the Safe
-/// transaction an `execTransaction` runs, a Privacy Pools router call.
+/// What a known function's arguments mean, read by the reader its selector picks.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Reading {
+    /// An ERC20 `transfer`, `approve` or `transferFrom`.
+    Token(TokenAmount),
+    /// What an `execTransaction` call makes the Safe do.
+    Safe(Box<SafeExec>),
+    /// What a Privacy Pools router call deposits or withdraws.
+    Pool(Box<PoolCall>),
+}
+
+/// A call's data: the function from the signature database, and its arguments' meaning when the
+/// function is one rahakott reads.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallView {
     pub decoded: Option<DecodedCall>,
-    pub token: Option<TokenAmount>,
-    /// What an `execTransaction` call makes the Safe do.
-    pub safe: Option<Box<SafeExec>>,
-    /// What a Privacy Pools router call deposits or withdraws.
-    pub pool: Option<PoolCall>,
+    pub reading: Option<Reading>,
 }
 
 impl CallView {
-    /// The call for a one-line summary, most specific reading first.
-    pub fn summary(&self, symbol: &str) -> Option<String> {
-        match (&self.safe, &self.pool, &self.decoded) {
-            (Some(safe), _, _) => Some(safe.summary(symbol)),
-            (None, Some(pool), _) => Some(pool.summary()),
-            (None, None, Some(call)) => Some(call.inline()),
-            (None, None, None) => None,
+    pub fn token(&self) -> Option<&TokenAmount> {
+        match &self.reading {
+            Some(Reading::Token(token)) => Some(token),
+            _ => None,
         }
     }
 
-    /// The `function` row and what the call does; empty when the function is unknown.
+    /// The call for a one-line summary.
+    pub fn summary(&self, symbol: &str) -> Option<String> {
+        match (&self.reading, &self.decoded) {
+            (Some(Reading::Safe(safe)), _) => Some(safe.summary(symbol)),
+            (Some(Reading::Pool(pool)), _) => Some(pool.summary()),
+            (_, Some(call)) => Some(call.inline()),
+            (_, None) => None,
+        }
+    }
+
+    /// The `function` row and what the call does.
     pub fn rows(&self, symbol: &str) -> Vec<(String, String)> {
         let mut rows = vec![];
-        let Some(call) = &self.decoded else { return rows };
-        match (&self.safe, &self.pool) {
-            (Some(safe), _) => {
-                rows.push(("function".into(), "execTransaction (Safe transaction)".into()));
-                rows.extend(safe.rows(symbol));
+        if let Some(call) = &self.decoded {
+            let function = match &self.reading {
+                Some(Reading::Safe(_)) => "execTransaction (Safe transaction)".to_owned(),
+                // Its rows say what the arguments mean.
+                Some(Reading::Pool(_)) => call.signature.split('(').next().unwrap_or_default().to_owned(),
+                _ => call.display(),
+            };
+            rows.push(("function".into(), function));
+            if !call.alternatives.is_empty() {
+                rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
             }
-            (None, Some(pool)) => {
-                rows.push(("function".into(), call.signature.split('(').next().unwrap_or_default().to_owned()));
-                rows.extend(pool.rows(symbol));
-            }
-            (None, None) => rows.push(("function".into(), call.display())),
         }
-        if !call.alternatives.is_empty() {
-            rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
+        match &self.reading {
+            Some(Reading::Token(token)) => rows.push(("token amount".into(), format!("{} {}", token.amount, token.symbol))),
+            Some(Reading::Safe(safe)) => rows.extend(safe.rows(symbol)),
+            Some(Reading::Pool(pool)) => rows.extend(pool.rows(symbol)),
+            None => {}
         }
-        if let Some(token) = &self.token {
-            rows.push(("token amount".into(), format!("{} {}", token.amount, token.symbol)));
+        rows
+    }
+
+    /// Rows for one call of a batch or a Safe transaction with `data`, indented under its target.
+    pub fn nested_rows(&self, data: &[u8], symbol: &str) -> Vec<(String, String)> {
+        if data.is_empty() {
+            return vec![];
         }
+        let mut rows = vec![("  contract".to_owned(), contract_label(self.decoded.as_ref()))];
+        if self.decoded.is_none() {
+            let selector = Bytes::copy_from_slice(&data[..data.len().min(4)]);
+            rows.push(("  data".into(), format!("{} bytes, unknown selector {selector}", data.len())));
+        }
+        // Warnings stay flush so they stand out.
+        let nest = |label: String| if label.starts_with('⚠') { label } else { format!("  {label}") };
+        rows.extend(self.rows(symbol).into_iter().map(|(label, value)| (nest(label), value)));
         rows
     }
 }
 
-/// Runs every decoder over a call to `to` with `value` and `data`.
+/// Reads a call to `to` with `value` and `data`: its function, and the reader for its selector.
 pub async fn inspect_call(
     d: &Daemon,
     provider: &DynProvider,
@@ -101,19 +133,23 @@ pub async fn inspect_call(
     data: &[u8],
     verified: Option<&VerifiedContract>,
 ) -> CallView {
-    if data.len() < 4 {
-        return CallView::default();
-    }
+    let Some(&selector) = data.first_chunk::<4>() else { return CallView::default() };
     let decoded = d.sigs.decode_call(data, verified).await;
-    let token = match &decoded {
-        Some(call) => token_amount(provider, to, call).await,
-        None => None,
+    let reading = match selector {
+        IERC20::transferCall::SELECTOR | IERC20::approveCall::SELECTOR | IERC20::transferFromCall::SELECTOR => {
+            token_amount(provider, to, data).await.map(Reading::Token)
+        }
+        // Boxed, since the Safe's own call is read with this again.
+        ISafe::execTransactionCall::SELECTOR => {
+            Box::pin(safe::inspect(d, provider, chain_id, to, data)).await.map(|exec| Reading::Safe(Box::new(exec)))
+        }
+        s if privacypools::SELECTORS.contains(&s) => {
+            let symbol = d.chain(chain_id).map(|c| c.symbol).unwrap_or_default();
+            privacypools::inspect(provider, to, data, value, &symbol).await.map(|call| Reading::Pool(Box::new(call)))
+        }
+        _ => None,
     };
-    // Boxed, since the Safe's own call is read with this again.
-    let safe = Box::pin(safe::inspect(d, provider, chain_id, to, data)).await.map(Box::new);
-    let symbol = d.chain(chain_id).map(|c| c.symbol).unwrap_or_default();
-    let pool = privacypools::inspect(provider, to, data, value, &symbol).await;
-    CallView { decoded, token, safe, pool }
+    CallView { decoded, reading }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +210,7 @@ impl PreparedTx {
             _ if value.is_zero() => "deploy contract".into(),
             _ => format!("deploy contract with {} {}", eth(value), self.symbol),
         });
-        if let Some(token) = &self.call.token {
+        if let Some(token) = self.call.token() {
             parts.push(format!("{} {}", token.amount, token.symbol));
         }
         // Last, since a long call is cut to fit the terminal.
@@ -251,9 +287,9 @@ impl PreparedTx {
             "estimate": self.estimate,
             "simulation": self.simulation,
             "decoded": self.call.decoded,
-            "token": self.call.token,
-            "safe": self.call.safe,
-            "pool": self.call.pool,
+            "token": self.call.token(),
+            "safe": match &self.call.reading { Some(Reading::Safe(safe)) => Some(safe), _ => None },
+            "pool": match &self.call.reading { Some(Reading::Pool(pool)) => Some(pool), _ => None },
             "balance": self.balance,
             "maxCost": self.max_cost(),
         })
@@ -385,14 +421,13 @@ async fn fill_fees(provider: &DynProvider, req: &mut TransactionRequest) -> Resu
     Ok(())
 }
 
-pub async fn token_amount(provider: &DynProvider, token: Address, call: &DecodedCall) -> Option<TokenAmount> {
-    let amount = match call.signature.as_str() {
-        "transfer(address,uint256)" | "approve(address,uint256)" => call.values.get(1),
-        "transferFrom(address,address,uint256)" => call.values.get(2),
-        _ => None,
-    }?
-    .as_uint()?
-    .0;
+async fn token_amount(provider: &DynProvider, token: Address, data: &[u8]) -> Option<TokenAmount> {
+    let amount = match *data.first_chunk::<4>()? {
+        IERC20::transferCall::SELECTOR => IERC20::transferCall::abi_decode(data).ok()?.amount,
+        IERC20::approveCall::SELECTOR => IERC20::approveCall::abi_decode(data).ok()?.amount,
+        IERC20::transferFromCall::SELECTOR => IERC20::transferFromCall::abi_decode(data).ok()?.amount,
+        _ => return None,
+    };
     let erc20 = IERC20::new(token, provider);
     let decimals = erc20.decimals().call().await.ok()?;
     let symbol = erc20.symbol().call().await.unwrap_or_else(|_| "tokens".into());

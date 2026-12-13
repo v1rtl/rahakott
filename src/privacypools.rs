@@ -99,6 +99,13 @@ pub enum PoolCall {
     },
 }
 
+/// The router functions `inspect` reads.
+pub const SELECTORS: [[u8; 4]; 3] = [
+    IPPRouter::depositExactSharesCall::SELECTOR,
+    IPPRouter::depositExactSharesNativeCall::SELECTOR,
+    IPPRouter::withdrawToUnderlyingCall::SELECTOR,
+];
+
 /// Reads a PPRouter call to `router`; `None` for anything else.
 pub async fn inspect(provider: &DynProvider, router: Address, input: &[u8], value: U256, native: &str) -> Option<PoolCall> {
     let contract = IPPRouter::new(router, provider);

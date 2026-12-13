@@ -22,14 +22,14 @@ use alloy::{
     sol,
     sol_types::{SolCall, SolValue},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
     daemon::Daemon,
-    decode::{DecodedCall, contract_label},
     rpc::RpcError,
     signer::WalletSigner,
-    tx::{self, FeeOverrides, PreparedTx, Simulation, eth},
+    tx::{self, CallView, FeeOverrides, PreparedTx, Simulation, eth},
 };
 
 sol! {
@@ -51,12 +51,14 @@ const MAX_CALLS: usize = 32;
 /// How long the sequential executor waits for a call to land before estimating the next one.
 const RECEIPT_WAIT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BatchCall {
     pub to: Address,
     pub value: U256,
     pub data: Bytes,
-    pub decoded: Option<DecodedCall>,
+    /// Read when the batch is prepared.
+    #[serde(flatten)]
+    pub view: CallView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +144,7 @@ pub struct Request {
     pub atomic_required: bool,
 }
 
-/// Validates a `wallet_sendCalls` request and decodes its calls.
+/// Validates a `wallet_sendCalls` request.
 pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Result<Request, RpcError> {
     let chain_id = p["chainId"]
         .as_str()
@@ -189,16 +191,19 @@ pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Resu
             Some(v) => v.parse().map_err(|_| RpcError::invalid_params(format!("call {i} has invalid data")))?,
             None => Bytes::new(),
         };
-        let decoded = decode(d, chain_id, to, &data).await;
-        calls.push(BatchCall { to, value, data, decoded });
+        calls.push(BatchCall { to, value, data, view: CallView::default() });
     }
     Ok(Request { id, chain_id, from, calls, atomic_required: p["atomicRequired"].as_bool().unwrap_or(false) })
 }
 
 /// Prepares a request from an account (not a Safe) for the queue.
 pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<PreparedBatch, RpcError> {
-    let Request { id, chain_id, from, calls, atomic_required } = request;
+    let Request { id, chain_id, from, mut calls, atomic_required } = request;
     let provider = d.provider(chain_id)?;
+    for call in &mut calls {
+        let contract = d.verified.contract(chain_id, call.to).await;
+        call.view = tx::inspect_call(d, &provider, chain_id, call.to, call.value, &call.data, contract.as_deref()).await;
+    }
     let executors = &d.config.batch_executors;
     let mode = match (delegation(&provider, from).await?, atomic_required) {
         (Delegation::To(delegate), _) if executors.contains(&delegate) => Mode::Atomic { executor: delegate, upgrade: false },
@@ -234,14 +239,6 @@ pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<
     };
     let tx = tx::prepare(d, req, chain_id, true, sim).await?;
     Ok(PreparedBatch { id, origin: origin.to_owned(), from, chain_id, calls, mode, tx })
-}
-
-async fn decode(d: &Daemon, chain_id: u64, to: Address, data: &[u8]) -> Option<DecodedCall> {
-    if data.len() < 4 {
-        return None;
-    }
-    let contract = d.verified.contract(chain_id, to).await;
-    d.sigs.decode_call(data, contract.as_deref()).await
 }
 
 impl PreparedBatch {
@@ -282,14 +279,7 @@ impl PreparedBatch {
             if !call.value.is_zero() {
                 rows.push(("  value".into(), format!("{} {}", eth(call.value), self.tx.symbol)));
             }
-            if !call.data.is_empty() {
-                rows.push(("  contract".into(), contract_label(call.decoded.as_ref())));
-            }
-            match &call.decoded {
-                Some(decoded) => rows.push(("  function".into(), decoded.display())),
-                None if call.data.is_empty() => {}
-                None => rows.push(("  data".into(), format!("{} bytes, unknown selector", call.data.len()))),
-            }
+            rows.extend(call.view.nested_rows(&call.data, &self.tx.symbol));
         }
         // Fee rows of the underlying transaction.
         let keep: &[&str] = match self.mode {
@@ -311,7 +301,7 @@ impl PreparedBatch {
             "id": self.id,
             "atomic": matches!(self.mode, Mode::Atomic { .. }),
             "upgrade": matches!(self.mode, Mode::Atomic { upgrade: true, .. }),
-            "calls": self.calls.iter().map(|c| json!({ "to": c.to, "value": c.value, "data": c.data, "decoded": c.decoded })).collect::<Vec<_>>(),
+            "calls": self.calls,
             "tx": self.tx.data(),
         })
     }
