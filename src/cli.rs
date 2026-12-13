@@ -5,15 +5,17 @@ use std::io::{IsTerminal, Read};
 use alloy::primitives::{U256, utils::parse_units};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use console::style;
+use console::{Style, style};
 use serde_json::{Value, json};
 
 use crate::{
+    assets,
     config::Paths,
     control::Client,
     daemon::ControlError,
     ledger::Derivation,
     queue::{Item, QueueEvent, now_secs},
+    screen::{ChainResult, Outcome, Relayer, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
     tx::FeeOverrides,
 };
 
@@ -704,6 +706,47 @@ mod tests {
         assert_eq!(parse_fee("100wei").unwrap(), U256::from(100));
         assert!(parse_fee("abc").is_err());
     }
+
+    #[test]
+    fn screen_lines() {
+        console::set_colors_enabled(false);
+        let report = |value: Value| -> Report { serde_json::from_value(value).unwrap() };
+        let gnosis = json!({ "chainId": 100, "name": "Gnosis", "outcome": { "kind": "clean" }, "safe": { "kind": "clean" } });
+        let address = "0x1111111111111111111111111111111111111111";
+
+        let fresh = report(json!({ "address": address, "verdict": "fresh", "checked": 1, "chains": [gnosis] }));
+        assert_eq!(screen_line(&fresh), format!("{address}  FRESH"));
+
+        let used = report(json!({
+            "address": address, "verdict": "used", "chains": [gnosis],
+            "relayers": [
+                { "relayer": "cow", "outcome": { "kind": "signed", "chainId": 100, "reference": "0x1234567890abcdef1234" } },
+                { "relayer": "across", "outcome": { "kind": "signed", "chainId": 8453, "reference": "0x9e8c" } },
+            ],
+        }));
+        assert_eq!(
+            screen_line(&used),
+            format!("{address}  USED          CoW order on Gnosis (0x12345678…), Across deposit from chain 8453 (0x9e8c)")
+        );
+
+        let traced = report(json!({
+            "address": address, "verdict": "traced", "unchecked": ["UniswapX"], "chains": [gnosis],
+            "relayers": [
+                { "relayer": "uniswapX", "outcome": { "kind": "unreachable", "error": "UniswapX API: HTTP 500" } },
+                { "relayer": "across", "outcome": { "kind": "received", "chainId": 100, "reference": "0xad39" } },
+            ],
+        }));
+        assert_eq!(
+            screen_line(&traced),
+            format!("{address}  TRACED        Across fill on Gnosis (0xad39); not fully checked: UniswapX")
+        );
+
+        let inconclusive = report(json!({
+            "address": address, "verdict": "inconclusive", "unchecked": ["CoW"], "chains": [gnosis],
+            "relayers": [{ "relayer": "cow", "outcome": { "kind": "unreachable", "error": "CoW API: HTTP 503" } }],
+        }));
+        assert_eq!(screen_line(&inconclusive), format!("{address}  INCONCLUSIVE  CoW (CoW API: HTTP 503)"));
+    }
 }
 
 #[derive(Subcommand)]
@@ -767,6 +810,179 @@ pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Resu
         }
     }
     Ok(())
+}
+
+/// Screens one account, or every keystore account one after another, and returns the exit code of
+/// the worst verdict.
+pub async fn screen(paths: &Paths, account: Option<&str>, all: bool, as_json: bool) -> Result<i32> {
+    let mut c = client(paths).await?;
+    let mut targets: Vec<Option<String>> = vec![];
+    let mut skipped: Vec<String> = vec![];
+    if all {
+        let accounts = c.call("accounts", json!({ "names": false })).await.map_err(control)?;
+        for a in accounts.as_array().into_iter().flatten() {
+            match a["address"].as_str() {
+                Some(address) if !targets.iter().flatten().any(|t| t == address) => targets.push(Some(address.into())),
+                Some(_) => {}
+                None => skipped.push(a["unit"].as_str().unwrap_or_default().into()),
+            }
+        }
+    } else {
+        targets.push(account.map(str::to_owned));
+    }
+
+    let mut reports: Vec<Report> = vec![];
+    let mut warned = false;
+    for target in targets {
+        let report = c.call("screen", json!({ "account": target })).await.map_err(control)?;
+        let report: Report = serde_json::from_value(report)?;
+        if all && !warned && report.chains.iter().any(|r| r.public_rpc) {
+            eprintln!(
+                "{}",
+                style("screening every account through the same public RPCs lets their operators link the addresses to your IP").yellow()
+            );
+            warned = true;
+        }
+        if !as_json {
+            println!("{}", screen_line(&report));
+        }
+        reports.push(report);
+    }
+
+    if as_json {
+        let out = if all { json!({ "reports": reports, "skipped": skipped }) } else { json!(reports[0]) };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        for unit in &skipped {
+            println!("skipped {unit}: address unknown until first unlock");
+        }
+    }
+
+    let worst = reports.iter().map(|r| &r.verdict).max_by_key(|v| v.severity());
+    let code = worst.map_or(0, Verdict::exit_code);
+    let inconclusive = Verdict::Inconclusive { unchecked: vec![] };
+    if !skipped.is_empty() && worst.is_none_or(|v| v.severity() < inconclusive.severity()) {
+        return Ok(inconclusive.exit_code());
+    }
+    Ok(code)
+}
+
+fn screen_line(report: &Report) -> String {
+    let address = report.address.to_checksum(None);
+    // `Chain (detail, detail)` for every chain with something to say.
+    let named = |f: &dyn Fn(&ChainResult) -> Vec<String>| -> String {
+        let chains: Vec<String> = report
+            .chains
+            .iter()
+            .filter_map(|r| {
+                let parts = f(r);
+                (!parts.is_empty()).then(|| format!("{} ({})", r.name, parts.join(", ")))
+            })
+            .collect();
+        chains.join(", ")
+    };
+    let chain_name =
+        |id: u64| report.chains.iter().find(|c| c.chain_id == id).map_or(format!("chain {id}"), |c| c.name.clone());
+    // The chains' details, then `Relayer what` for every relayer with something to say.
+    let relayed = |chains: String, f: &dyn Fn(&RelayerResult) -> Option<String>| -> String {
+        let relayers = report.relayers.iter().filter_map(f);
+        std::iter::once(chains).filter(|s| !s.is_empty()).chain(relayers).collect::<Vec<_>>().join(", ")
+    };
+    let short = |reference: &str| match reference.get(..10) {
+        Some(head) if reference.len() > 12 => format!("{head}…"),
+        _ => reference.to_owned(),
+    };
+    let (paint, label, detail) = match &report.verdict {
+        Verdict::Fresh { .. } => return format!("{address}  {}", style("FRESH").green()),
+        Verdict::Used => {
+            let detail = named(&|r| {
+                let mut parts = vec![];
+                match &r.outcome {
+                    Outcome::Signed { nonce, delegate } => {
+                        parts.extend(nonce.map(|n| format!("nonce {n}")));
+                        parts.extend(delegate.map(|d| format!("delegated to {}", d.to_checksum(None))));
+                    }
+                    Outcome::Permit { tokens } => parts.push(format!("permit on {}", tokens.join(", "))),
+                    _ => {}
+                }
+                if let Some(SafeOutcome::Signed { safe, signature }) = &r.safe {
+                    let what = match signature {
+                        SafeSignature::Confirmation => "Safe confirmation",
+                        SafeSignature::Proposal => "Safe proposal",
+                        SafeSignature::Message => "Safe message",
+                        SafeSignature::Delegate => "Safe delegate",
+                    };
+                    parts.push(match safe {
+                        Some(safe) => format!("{what} for {}", safe.to_checksum(None)),
+                        None => what.into(),
+                    });
+                }
+                parts
+            });
+            let detail = relayed(detail, &|r| match &r.outcome {
+                RelayerOutcome::Signed { chain_id, reference } => {
+                    let what = if r.relayer == Relayer::Across { "deposit from" } else { "order on" };
+                    Some(format!("{} {what} {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
+                }
+                _ => None,
+            });
+            (Style::new().red(), "USED", detail)
+        }
+        Verdict::Traced { unchecked } => {
+            let mut detail = named(&|r| {
+                let mut parts = vec![];
+                if let Outcome::Received { balance, symbol } = &r.outcome {
+                    parts.push(format!("{} {symbol}", assets::display(*balance, 18)));
+                }
+                match &r.safe {
+                    Some(SafeOutcome::Owner { safes, .. }) if safes.len() == 1 => {
+                        parts.push(format!("owns Safe {}", safes[0].to_checksum(None)))
+                    }
+                    Some(SafeOutcome::Owner { safes, .. }) => parts.push(format!("owns {} Safes", safes.len())),
+                    _ => {}
+                }
+                parts
+            });
+            detail = relayed(detail, &|r| match &r.outcome {
+                RelayerOutcome::Received { chain_id, reference } => {
+                    Some(format!("{} fill on {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
+                }
+                _ => None,
+            });
+            if !unchecked.is_empty() {
+                detail.push_str(&format!("; not fully checked: {}", unchecked.join(", ")));
+            }
+            (Style::new().yellow(), "TRACED", detail)
+        }
+        Verdict::Inconclusive { unchecked } if unchecked.is_empty() => {
+            (Style::new().yellow(), "INCONCLUSIVE", "no chains configured".into())
+        }
+        Verdict::Inconclusive { .. } => {
+            let detail = named(&|r| {
+                let mut parts = vec![];
+                if let Outcome::Unreachable { error } = &r.outcome {
+                    parts.push(error.clone());
+                }
+                if let Some(SafeOutcome::Unreachable { error }) = &r.safe {
+                    parts.push(error.clone());
+                }
+                parts
+            });
+            let detail = relayed(detail, &|r| match &r.outcome {
+                RelayerOutcome::Unreachable { error } => Some(format!("{} ({error})", r.relayer)),
+                _ => None,
+            });
+            (Style::new().yellow(), "INCONCLUSIVE", detail)
+        }
+        Verdict::Contract => {
+            let chains: Vec<&str> =
+                report.chains.iter().filter(|r| r.outcome == Outcome::Contract).map(|r| r.name.as_str()).collect();
+            (Style::new().cyan(), "NOT AN EOA", format!("contract code on {}", chains.join(", ")))
+        }
+    };
+    // Pad before styling: the escape codes would otherwise count towards the width.
+    let label = paint.apply_to(format!("{label:<12}"));
+    format!("{address}  {label}  {detail}")
 }
 
 pub async fn resolve(paths: &Paths, input: &str, chain: Option<u64>) -> Result<()> {
