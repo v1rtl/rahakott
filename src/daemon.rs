@@ -99,6 +99,10 @@ pub struct ApproveParams {
     /// `relay`. Without it, the signatures are only collected.
     #[serde(default)]
     pub execute: Option<String>,
+    /// Safe transactions: propose it to the Transaction Service as this proposer, without signing
+    /// as an owner.
+    #[serde(default)]
+    pub propose_as: Option<Address>,
 }
 
 pub struct Daemon {
@@ -123,6 +127,8 @@ pub struct Daemon {
     pub safe_dismissed: Mutex<std::collections::HashSet<alloy::primitives::B256>>,
     /// Transactions that executed Safe transactions approved here, by Safe transaction hash.
     pub safe_executions: Mutex<HashMap<alloy::primitives::B256, alloy::primitives::B256>>,
+    /// Keystore accounts that are proposers of a Safe on a chain, and when that was read.
+    pub safe_proposers: Mutex<safe::proposer::Cache>,
     providers: Mutex<HashMap<u64, DynProvider>>,
     ws_providers: tokio::sync::Mutex<HashMap<u64, DynProvider>>,
 }
@@ -151,6 +157,7 @@ impl Daemon {
             safe_refresh: Default::default(),
             safe_dismissed: Mutex::default(),
             safe_executions: Mutex::default(),
+            safe_proposers: Mutex::default(),
             providers: Mutex::default(),
             ws_providers: Default::default(),
             config,
@@ -687,8 +694,8 @@ impl Daemon {
         if params.signers.is_some() && !matches!(payload, Payload::SafeTx(_) | Payload::SafeMessage(_)) {
             return Err((ControlError::new("signers only apply to Safe transactions and messages"), None));
         }
-        if params.execute.is_some() && !matches!(payload, Payload::SafeTx(_)) {
-            return Err((ControlError::new("executing only applies to Safe transactions"), None));
+        if (params.execute.is_some() || params.propose_as.is_some()) && !matches!(payload, Payload::SafeTx(_)) {
+            return Err((ControlError::new("executing and proposing only apply to Safe transactions"), None));
         }
         let err = |e: ControlError| (e, None);
         match payload {

@@ -97,6 +97,120 @@ pub enum SafeCommand {
     },
     /// Forget a Safe. Nothing changes on-chain; add it again with `rahakott safe add`.
     Remove { target: String },
+    /// Manage proposers: accounts that propose transactions to a Safe without being owners.
+    Proposer {
+        #[command(subcommand)]
+        command: ProposerCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProposerCommand {
+    /// Let an account propose transactions to a Safe. A keystore owner signs; the Safe must be
+    /// deployed on the chains.
+    Add {
+        safe: String,
+        /// The proposer: an address, ENS name or keystore account.
+        proposer: String,
+        /// A chain, by ID or name. Repeat for each; by default every chain the Safe is deployed on.
+        #[arg(long = "chain")]
+        chains: Vec<String>,
+        /// The owner who signs (by default a keystore owner that needs no password).
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long, default_value = "rahakott")]
+        label: String,
+        /// When it stops being a proposer: a date (`2027-06-30`), or from now (`30d`, `12h`).
+        #[arg(long, value_parser = parse_expiry)]
+        expires: Option<String>,
+        /// Make it a proposer for every Safe of the signing owner, not just this one.
+        #[arg(long)]
+        all_safes: bool,
+    },
+    /// Remove a proposer, signed by the owner who added it or by the proposer itself.
+    Remove {
+        safe: String,
+        proposer: String,
+        #[arg(long = "chain")]
+        chains: Vec<String>,
+        /// Who signs: the owner who added it, or the proposer.
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// List a Safe's proposers.
+    List {
+        safe: String,
+        #[arg(long = "chain")]
+        chains: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose a transaction to a Safe as a proposer; its owners sign and execute it.
+    Send {
+        safe: String,
+        /// The proposer, a keystore account.
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        chain: String,
+        /// The recipient: an address or ENS name.
+        #[arg(long)]
+        to: String,
+        /// Native currency to send, e.g. `0.1` or `100gwei` (a bare number is in ether).
+        #[arg(long, value_parser = parse_value)]
+        value: Option<U256>,
+        #[arg(long)]
+        data: Option<alloy::primitives::Bytes>,
+        /// Replace the queued transaction with this nonce instead of taking the next.
+        #[arg(long)]
+        nonce: Option<U256>,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+        /// Propose even though the transaction failed to simulate.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// `2027-06-30`, a full RFC 3339 time, or a span from now (`30d`, `12h`), as the RFC 3339 time
+/// the Transaction Service takes.
+fn parse_expiry(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.contains('T') {
+        return Ok(s.to_owned());
+    }
+    if let Some((amount, unit)) = s.split_at_checked(s.len().saturating_sub(1))
+        && let Ok(amount) = amount.parse::<u64>()
+    {
+        let seconds = match unit {
+            "d" => amount * 86_400,
+            "h" => amount * 3_600,
+            _ => return Err(format!("`{s}`: use a date like 2027-06-30, or a span like 30d or 12h")),
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        return Ok(rfc3339(now + seconds));
+    }
+    match s.split('-').map(|p| p.parse::<u32>()).collect::<Result<Vec<_>, _>>().as_deref() {
+        Ok([y, m, d]) if (1..=12).contains(m) && (1..=31).contains(d) => Ok(format!("{y:04}-{m:02}-{d:02}T00:00:00Z")),
+        _ => Err(format!("`{s}`: use a date like 2027-06-30, or a span like 30d or 12h")),
+    }
+}
+
+/// Seconds since the epoch as an RFC 3339 UTC time (Howard Hinnant's `civil_from_days`).
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3_600, rest % 3_600 / 60, rest % 60)
 }
 
 /// How `safe send` and `safe reject` approve what they queue.
@@ -264,6 +378,7 @@ pub async fn run(paths: &Paths, cmd: SafeCommand) -> Result<()> {
             let queued = call(&mut c, "safe_send", json!({ "target": target, "chain": chain, "nonce": nonce })).await?;
             cli::approve(&mut c, approve.for_id(queued["id"].as_u64().unwrap_or_default())).await
         }
+        SafeCommand::Proposer { command } => proposer(&mut c, command).await,
         SafeCommand::Remove { target } => {
             let removed = call(&mut c, "safe_remove", json!({ "target": target })).await?;
             println!("removed {}  {}", addr(&removed["address"]), removed["label"].as_str().unwrap_or_default());
@@ -272,6 +387,106 @@ pub async fn run(paths: &Paths, cmd: SafeCommand) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+async fn proposer(c: &mut Client, command: ProposerCommand) -> Result<()> {
+    match command {
+        ProposerCommand::Add { safe, proposer, chains, by, label, expires, all_safes } => {
+            let proposer = account(c, &proposer).await?;
+            let by = match by {
+                Some(by) => Some(account(c, &by).await?),
+                None => None,
+            };
+            let params = json!({
+                "target": safe, "proposer": proposer, "chains": chains, "by": by,
+                "label": label, "expires": expires, "allSafes": all_safes,
+            });
+            let added = signed_call(c, "safe_proposer_add", params).await?;
+            let chains: Vec<&str> = added["added"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            println!("{proposer} can propose to {} on {}, added by {}", added["label"].as_str().unwrap_or_default(), chains.join(", "), addr(&added["by"]));
+            print_errors(&added);
+        }
+        ProposerCommand::Remove { safe, proposer, chains, by } => {
+            let proposer = account(c, &proposer).await?;
+            let by = match by {
+                Some(by) => Some(account(c, &by).await?),
+                None => None,
+            };
+            let params = json!({ "target": safe, "proposer": proposer, "chains": chains, "by": by });
+            let removed = signed_call(c, "safe_proposer_remove", params).await?;
+            let chains: Vec<&str> = removed["removed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            println!("{proposer} no longer proposes to {} on {}", removed["label"].as_str().unwrap_or_default(), chains.join(", "));
+            print_errors(&removed);
+        }
+        ProposerCommand::List { safe, chains, json: as_json } => {
+            let listed = call(c, "safe_proposer_list", json!({ "target": safe, "chains": chains })).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&listed)?);
+                return Ok(());
+            }
+            let proposers = listed["proposers"].as_array().cloned().unwrap_or_default();
+            if proposers.is_empty() {
+                println!("{} has no proposers", listed["label"].as_str().unwrap_or_default());
+            }
+            for p in proposers {
+                let mut notes = vec![format!("added by {}", addr(&p["addedBy"]))];
+                if p["allSafes"].as_bool().unwrap_or(false) {
+                    notes.push("for all their Safes".into());
+                }
+                if let Some(expires) = p["expires"].as_str() {
+                    notes.push(format!("until {expires}"));
+                }
+                if p["local"].as_bool().unwrap_or(false) {
+                    notes.push("yours".into());
+                }
+                println!(
+                    "{}  {:<9}  {}  ({})",
+                    addr(&p["proposer"]),
+                    p["chain"].as_str().unwrap_or_default(),
+                    p["label"].as_str().unwrap_or_default(),
+                    notes.join(", ")
+                );
+            }
+            print_errors(&listed);
+        }
+        ProposerCommand::Send { safe, from, chain, to, value, data, nonce, yes, force } => {
+            let from = account(c, &from).await?;
+            if !local_accounts(c).await?.iter().any(|(a, _)| *a == from) {
+                bail!("{from} isn't in any known keystore");
+            }
+            let params = json!({
+                "target": safe, "chain": chain, "to": to, "value": value.unwrap_or_default(),
+                "data": data.unwrap_or_default(), "nonce": nonce, "proposer": from,
+            });
+            let queued = call(c, "safe_send", params).await?;
+            let mut args = ApproveArgs::new(queued["id"].as_u64().unwrap_or_default(), yes);
+            args.propose_as = Some(from.to_string());
+            args.force = force;
+            cli::approve(c, args).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Calls a method that signs with a keystore account: a dry run says which and whether it needs
+/// a password or a Ledger.
+async fn signed_call(c: &mut Client, method: &str, mut params: Value) -> Result<Value> {
+    params["dryRun"] = json!(true);
+    let plan = call(c, method, params.clone()).await?;
+    params["dryRun"] = json!(false);
+    if plan["needsPassword"].as_bool().unwrap_or(false) {
+        params["password"] = json!(cli::password(&format!("Password for {}", addr(&plan["by"])))?);
+    }
+    if plan["ledger"].as_bool().unwrap_or(false) {
+        eprintln!("confirm on your Ledger…");
+    }
+    call(c, method, params).await
+}
+
+fn print_errors(v: &Value) {
+    for error in v["errors"].as_array().into_iter().flatten() {
+        eprintln!("{}", style(format!("error: {}", error.as_str().unwrap_or_default())).red());
     }
 }
 
@@ -686,6 +901,9 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
     let local_info = |a: Address| local.iter().find(|l| l["address"].as_str().and_then(|s| s.parse().ok()) == Some(a));
 
     let message = s["message"].as_bool().unwrap_or(false);
+    if let Some(proposer) = proposer_for(c, s, args, local.is_empty()).await? {
+        return propose(c, id, s, proposer, args).await;
+    }
     println!();
     println!("{} of {threshold} owners have signed", signed.len());
     if message && !deployed {
@@ -867,6 +1085,68 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
     Ok(())
 }
 
+/// The proposer to propose as: `--propose-as`, the one the transaction was made for, or a
+/// keystore proposer when no keystore account is an owner.
+async fn proposer_for(c: &mut Client, s: &Value, args: &ApproveArgs, no_owners: bool) -> Result<Option<Address>> {
+    if let Some(input) = &args.propose_as {
+        return Ok(Some(account(c, input).await?));
+    }
+    if !args.sign_with.is_empty() || args.execute.is_some() || args.no_execute {
+        return Ok(None);
+    }
+    if let Some(proposer) = s["proposer"]["address"].as_str().and_then(|a| a.parse().ok()) {
+        return Ok(Some(proposer));
+    }
+    let proposers: Vec<Address> =
+        s["proposers"].as_array().into_iter().flatten().filter_map(|p| p["address"].as_str()?.parse().ok()).collect();
+    match proposers.as_slice() {
+        _ if !no_owners => Ok(None),
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        many if interactive() && !args.yes => {
+            let labels: Vec<String> = many.iter().map(ToString::to_string).collect();
+            let i = dialoguer::Select::new().with_prompt("Propose as").items(&labels).default(0).interact()?;
+            Ok(Some(many[i]))
+        }
+        many => Ok(Some(many[0])),
+    }
+}
+
+async fn propose(c: &mut Client, id: u64, s: &Value, proposer: Address, args: &ApproveArgs) -> Result<()> {
+    let info = s["proposers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&s["proposer"]))
+        .find(|p| p["address"].as_str().and_then(|a| a.parse().ok()) == Some(proposer))
+        .cloned()
+        .unwrap_or_default();
+    println!();
+    if info["registered"] == false {
+        println!("{}", style(format!("⚠ {proposer} isn't a proposer of this Safe; the Safe Transaction Service will refuse it")).yellow());
+    }
+    if !args.yes {
+        if !interactive() {
+            bail!("pass -y to approve without a terminal");
+        }
+        if !dialoguer::Confirm::new().with_prompt(format!("Propose as {proposer}?")).default(true).interact()? {
+            println!("not approved; #{id} is still queued");
+            return Ok(());
+        }
+    }
+    let mut passwords = serde_json::Map::new();
+    if info["needsPassword"].as_bool().unwrap_or(false) {
+        passwords.insert(proposer.to_string(), json!(cli::password(&format!("Password for {proposer}"))?));
+    }
+    if info["ledger"].as_bool().unwrap_or(false) {
+        eprintln!("confirm on your Ledger…");
+    }
+    let params = json!({ "id": id, "proposeAs": proposer, "passwords": passwords, "force": args.force });
+    let result = call(c, "queue_approve", params).await?;
+    println!("proposed as {proposer}; Safe transaction {}", style(result["safeTxHash"].as_str().unwrap_or_default()).cyan());
+    Ok(())
+}
+
 fn parse_addresses(v: &Value) -> Vec<Address> {
     v.as_array().into_iter().flatten().filter_map(|a| a.as_str()?.parse().ok()).collect()
 }
@@ -888,4 +1168,21 @@ fn capitalize(s: &str) -> String {
 /// An address from the daemon, checksummed.
 fn addr(v: &Value) -> String {
     v.as_str().and_then(|s| s.parse::<Address>().ok()).map_or_else(|| v.as_str().unwrap_or_default().to_owned(), |a| a.to_checksum(None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_expiry() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_798_761_600), "2027-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_825_600 + 3_661), "2000-02-29T13:01:01Z");
+        assert_eq!(parse_expiry("2027-06-30").unwrap(), "2027-06-30T00:00:00Z");
+        assert_eq!(parse_expiry("2027-06-30T12:00:00Z").unwrap(), "2027-06-30T12:00:00Z");
+        assert!(parse_expiry("30d").unwrap().ends_with('Z'));
+        assert!(parse_expiry("soon").is_err());
+        assert!(parse_expiry("2027-13-01").is_err());
+    }
 }

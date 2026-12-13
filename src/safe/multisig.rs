@@ -66,6 +66,8 @@ pub struct PreparedSafeTx {
     pub view: SafeExec,
     /// The dapp that sent it, or `safe` for one from the Safe's queue.
     pub origin: String,
+    /// The proposer that proposes it, for one made with `rahakott safe proposer send`.
+    pub proposer: Option<Address>,
 }
 
 /// How a fully signed transaction is sent.
@@ -258,6 +260,7 @@ async fn finish(
         simulation,
         view,
         origin: origin.to_owned(),
+        proposer: None,
     })
 }
 
@@ -414,9 +417,11 @@ impl Daemon {
         call: (Address, U256, Bytes, u8),
         nonce: Option<U256>,
         method: &str,
+        proposer: Option<Address>,
     ) -> Result<Value, ControlError> {
         let (safe, _) = self.resolve_safe(target)?;
-        let prepared = prepare(self, safe, chain_id, call, nonce, "rahakott").await?;
+        let mut prepared = prepare(self, safe, chain_id, call, nonce, "rahakott").await?;
+        prepared.proposer = proposer;
         let hash = prepared.hash;
         let mut details = prepared.details();
         self.ens.annotate(self, chain_id, &mut details).await;
@@ -462,6 +467,14 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
     }
     let keep = |p: &PreparedSafeTx| Some(Payload::SafeTx(Box::new(p.clone())));
     let err = |message: String, p: &PreparedSafeTx| (ControlError::new(message), keep(p));
+
+    let owners_acting = params.signers.is_some() || params.execute.is_some();
+    if let Some(proposer) = params.propose_as.or(ptx.proposer.filter(|_| !owners_acting)) {
+        if owners_acting {
+            return Err(err("proposing as a proposer doesn't sign as owners or execute".into(), &ptx));
+        }
+        return propose(d, params, &ptx, proposer).await.map_err(|e| err(e, &ptx));
+    }
 
     let signers = match &params.signers {
         Some(signers) => signers.clone(),
@@ -551,6 +564,25 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         }
         Err(e) => Err(err(e, &ptx)),
     }
+}
+
+/// Proposes the transaction as a proposer: its signature shows the service who sent it, but
+/// isn't an owner's, so every owner still has to sign.
+async fn propose(d: &Daemon, params: &ApproveParams, ptx: &PreparedSafeTx, proposer: Address) -> Result<(Value, Value), String> {
+    if !ptx.deployed {
+        return Err(format!("{} isn't deployed on {}, so the Safe Transaction Service can't take proposals for it", ptx.label, ptx.chain_name));
+    }
+    let service = d.safe_services.tx_service(ptx.chain_id).ok_or_else(|| format!("there's no Safe Transaction Service for {}", ptx.chain_name))?;
+    if ptx.proposed {
+        return Err(format!("{} is already proposed", ptx.hash));
+    }
+    let password = params.passwords.get(&proposer).cloned().or_else(|| params.password.clone());
+    let signer = d.signer(proposer, password).await.map_err(|e| e.message)?;
+    let signature = signer.sign_typed_data(&ptx.tx.typed_data(ptx.chain_id, ptx.safe)).await.map_err(|e| format!("signing as {proposer} failed: {e}"))?;
+    let signature = Bytes::from(signature.as_bytes().to_vec());
+    service.propose(ptx.safe, &ptx.tx, ptx.hash, proposer, &signature, &format!("rahakott ({})", ptx.origin)).await?;
+    tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %proposer, "safe transaction proposed");
+    Ok((json!(ptx.hash), json!({ "safeTxHash": ptx.hash, "proposedBy": proposer, "chainId": ptx.chain_id })))
 }
 
 /// Proposes the transaction with the first new signature and adds the rest as confirmations.
@@ -747,7 +779,23 @@ async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
             };
         }
     }
+    let service = ptx.deployed && d.safe_services.tx_service(ptx.chain_id).is_some();
+    let registered = if service { d.local_proposers(ptx.safe, ptx.chain_id, &ptx.owners).await } else { vec![] };
+    let proposer_info = |a: Address| {
+        let keyring = d.keyring.lock().unwrap();
+        json!({
+            "address": a,
+            "registered": registered.contains(&a) || ptx.owners.contains(&a),
+            "needsPassword": keyring.needs_password(a),
+            "ledger": keyring.ledger(a).is_some(),
+        })
+    };
+    let proposers: Vec<Value> = registered.iter().map(|a| proposer_info(*a)).collect();
+    let proposer = ptx.proposer.map(proposer_info);
     let mut details = ptx.details();
+    if let Some(p) = ptx.proposer {
+        details.insert(0, ("proposer".into(), p.to_string()));
+    }
     d.ens.annotate(d, ptx.chain_id, &mut details).await;
     let mut warnings = vec![];
     if let Some(reason) = &ptx.simulation {
@@ -770,7 +818,9 @@ async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
             "executors": executors,
             "relay": relay,
             "deployed": ptx.deployed,
-            "service": ptx.deployed && d.safe_services.tx_service(ptx.chain_id).is_some(),
+            "service": service,
+            "proposers": proposers,
+            "proposer": proposer,
         },
     })
 }

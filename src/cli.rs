@@ -81,6 +81,10 @@ pub struct ApproveArgs {
     /// Safe transactions: only sign, even if that's enough to execute.
     #[arg(long)]
     pub no_execute: bool,
+    /// Safe transactions: propose it to the Safe Transaction Service as this proposer, without
+    /// signing as an owner.
+    #[arg(long, conflicts_with_all = ["sign_with", "execute", "no_execute"])]
+    pub propose_as: Option<String>,
 }
 
 impl ApproveArgs {

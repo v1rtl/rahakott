@@ -188,6 +188,21 @@ pub struct Confirmation {
     pub signature: Option<Bytes>,
 }
 
+/// A proposer ("delegate" in the service's API).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delegate {
+    /// `None` when it's a proposer for every Safe of the delegator.
+    #[serde(default)]
+    pub safe: Option<Address>,
+    pub delegate: Address,
+    pub delegator: Address,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub expiry_date: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct Page<T> {
     results: Vec<T>,
@@ -204,9 +219,67 @@ impl TxService<'_> {
     }
 
     async fn post(&self, url: &str, body: Value) -> Result<(), String> {
+        self.send(reqwest::Method::POST, url, body).await
+    }
+
+    async fn send(&self, method: reqwest::Method, url: &str, body: Value) -> Result<(), String> {
         let s = self.services;
-        http::send(&SAFE_GATE, "Safe Transaction Service", || s.with_key(s.http.post(url).json(&body)), true).await?;
+        let request = || s.with_key(s.http.request(method.clone(), url).json(&body));
+        http::send(&SAFE_GATE, "Safe Transaction Service", request, true).await?;
         Ok(())
+    }
+
+    /// Proposers registered for `safe`, and for every Safe of `delegator`.
+    pub async fn delegates(&self, safe: Option<Address>, delegator: Option<Address>) -> Result<Vec<Delegate>, String> {
+        let mut query = vec!["limit=100".to_owned()];
+        if let Some(safe) = safe {
+            query.push(format!("safe={}", safe.to_checksum(None)));
+        }
+        if let Some(delegator) = delegator {
+            query.push(format!("delegator={}", delegator.to_checksum(None)));
+        }
+        let mut url = Some(format!("{}/v2/delegates/?{}", self.base, query.join("&")));
+        let mut delegates = vec![];
+        for _ in 0..QUEUE_PAGES {
+            let Some(page_url) = url.take() else { break };
+            let page: Page<Delegate> = self.get(&page_url).await?;
+            delegates.extend(page.results);
+            url = page.next.filter(|next| next.starts_with(SAFE_API));
+        }
+        Ok(delegates)
+    }
+
+    /// Registers `delegate` as a proposer for `safe` (every Safe of `delegator` without one), with
+    /// the delegator's signature of the service's `Delegate` message.
+    pub async fn add_delegate(
+        &self,
+        safe: Option<Address>,
+        delegate: Address,
+        delegator: Address,
+        signature: &Bytes,
+        label: &str,
+        expiry: Option<&str>,
+    ) -> Result<(), String> {
+        let body = json!({
+            "safe": safe.map(|s| s.to_checksum(None)),
+            "delegate": delegate.to_checksum(None),
+            "delegator": delegator.to_checksum(None),
+            "signature": signature,
+            "label": label,
+            "expiryDate": expiry,
+        });
+        self.post(&format!("{}/v2/delegates/", self.base), body).await
+    }
+
+    /// Removes a proposer, with the delegator's or the proposer's own signature.
+    pub async fn remove_delegate(&self, safe: Option<Address>, delegate: Address, delegator: Address, signature: &Bytes) -> Result<(), String> {
+        let url = format!("{}/v2/delegates/{}/", self.base, delegate.to_checksum(None));
+        let body = json!({
+            "safe": safe.map(|s| s.to_checksum(None)),
+            "delegator": delegator.to_checksum(None),
+            "signature": signature,
+        });
+        self.send(reqwest::Method::DELETE, &url, body).await
     }
 
     /// Unexecuted transactions from `nonce` up, lowest nonce first.
