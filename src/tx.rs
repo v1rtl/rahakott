@@ -19,6 +19,7 @@ use crate::{
     daemon::Daemon,
     decode::{DecodedCall, SignatureDb, contract_label},
     verified::VerifiedContract,
+    privacypools::{self, PoolCall},
     rpc::RpcError,
     safe::{self, SafeTx},
 };
@@ -58,6 +59,8 @@ pub struct PreparedTx {
     pub token: Option<TokenAmount>,
     /// What an `execTransaction` call makes the Safe do.
     pub safe: Option<SafeTx>,
+    /// What a Privacy Pools router call deposits or withdraws.
+    pub pool: Option<PoolCall>,
     pub balance: Option<U256>,
 }
 
@@ -103,10 +106,11 @@ impl PreparedTx {
             parts.push(format!("{} {}", token.amount, token.symbol));
         }
         // Last, since a long call is cut to fit the terminal.
-        match (&self.safe, &self.decoded) {
-            (Some(safe), _) => parts.push(safe.summary(&self.symbol)),
-            (None, Some(call)) => parts.push(call.inline()),
-            (None, None) => {}
+        match (&self.safe, &self.pool, &self.decoded) {
+            (Some(safe), _, _) => parts.push(safe.summary(&self.symbol)),
+            (None, Some(pool), _) => parts.push(pool.summary()),
+            (None, None, Some(call)) => parts.push(call.inline()),
+            (None, None, None) => {}
         }
         parts.join(" · ")
     }
@@ -157,12 +161,16 @@ impl PreparedTx {
             rows.push(("contract".into(), contract_label(self.decoded.as_ref())));
             match &self.decoded {
                 Some(call) => {
-                    match &self.safe {
-                        Some(safe) => {
+                    match (&self.safe, &self.pool) {
+                        (Some(safe), _) => {
                             rows.push(("function".into(), "execTransaction (Safe transaction)".into()));
                             rows.extend(safe.rows(&self.symbol));
                         }
-                        None => rows.push(("function".into(), call.display())),
+                        (None, Some(pool)) => {
+                            rows.push(("function".into(), call.signature.split('(').next().unwrap_or_default().to_owned()));
+                            rows.extend(pool.rows(&self.symbol));
+                        }
+                        (None, None) => rows.push(("function".into(), call.display())),
                     }
                     if !call.alternatives.is_empty() {
                         rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
@@ -195,6 +203,7 @@ impl PreparedTx {
             "decoded": self.decoded,
             "token": self.token,
             "safe": self.safe,
+            "pool": self.pool,
             "balance": self.balance,
             "maxCost": self.max_cost(),
         })
@@ -286,6 +295,10 @@ pub async fn prepare(
         Some(TxKind::Call(to)) => safe::inspect(d, provider, chain_id, to, &input).await,
         _ => None,
     };
+    let pool = match req.to {
+        Some(TxKind::Call(to)) => privacypools::inspect(provider, to, &input, req.value.unwrap_or_default(), &symbol).await,
+        _ => None,
+    };
     let balance = provider.get_balance(from).await.ok();
 
     Ok(PreparedTx {
@@ -300,6 +313,7 @@ pub async fn prepare(
         decoded,
         token,
         safe,
+        pool,
         balance,
     })
 }
@@ -452,7 +466,12 @@ pub fn upstream(err: TransportError) -> RpcError {
 }
 
 pub fn eth(wei: U256) -> String {
-    format_units(wei, 18).map(trim_decimals).unwrap_or_else(|_| wei.to_string())
+    units(wei, 18)
+}
+
+/// A token amount in whole units, without trailing zeros.
+pub fn units(amount: U256, decimals: u8) -> String {
+    format_units(amount, decimals).map(trim_decimals).unwrap_or_else(|_| amount.to_string())
 }
 
 pub fn gwei(wei: u128) -> String {

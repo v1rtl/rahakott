@@ -9,6 +9,7 @@ mod decode;
 mod ens;
 mod keyring;
 mod keystore;
+mod privacypools;
 mod queue;
 mod rpc;
 mod safe;
