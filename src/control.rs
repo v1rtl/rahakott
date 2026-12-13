@@ -184,7 +184,7 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
         }
         "unlock" => {
             let Unlock { target, password } = param(p)?;
-            Ok(json!(d.unlock(&target, password).await?))
+            Ok(d.unlock(&target, password).await?)
         }
         "export" => {
             let Unlock { target, password } = param(p)?;

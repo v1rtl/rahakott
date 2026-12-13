@@ -104,20 +104,27 @@ pub async fn status(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// How many addresses of a Frame seed signer `accounts` shows without `--all`.
+/// How many addresses of a Frame seed signer `accounts` shows without `--all` or a pager.
 const SEED_ADDRESSES: u64 = 10;
 
-pub async fn accounts(paths: &Paths, all: bool, as_json: bool, pager: bool) -> Result<()> {
+pub async fn accounts(paths: &Paths, all: bool, unlocked: bool, as_json: bool, pager: bool) -> Result<()> {
     let accounts = client(paths).await?.call("accounts", json!({})).await.map_err(control)?;
+    let accounts: Vec<Value> = accounts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| !unlocked || a["unlocked"].as_bool().unwrap_or(false))
+        .cloned()
+        .collect();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&accounts)?);
         return Ok(());
     }
-    let accounts = accounts.as_array().cloned().unwrap_or_default();
     if accounts.is_empty() {
-        println!("no keystores found");
+        println!("{}", if unlocked { "no accounts are unlocked" } else { "no keystores found" });
         return Ok(());
     }
+    let all = all || self::pager(pager).is_some();
     let mut out = String::new();
     let mut hidden: std::collections::BTreeMap<&str, usize> = Default::default();
     for a in &accounts {
@@ -206,13 +213,18 @@ pub async fn remove(paths: &Paths, target: &str, yes: bool) -> Result<()> {
 
 /// Shows `text` through `$RAHAKOTT_PAGER` or `$PAGER` (default `less`, with `LESS=FRX` unless
 /// `LESS` is set, so a screenful prints as is), or prints it when stdout isn't a terminal.
+/// The pager command, unless output goes straight to stdout.
+fn pager(enabled: bool) -> Option<String> {
+    let pager = std::env::var("RAHAKOTT_PAGER").or_else(|_| std::env::var("PAGER")).unwrap_or_else(|_| "less".into());
+    (enabled && std::io::stdout().is_terminal() && !pager.trim().is_empty() && pager.trim() != "cat").then_some(pager)
+}
+
 async fn page(text: &str, enabled: bool) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let pager = std::env::var("RAHAKOTT_PAGER").or_else(|_| std::env::var("PAGER")).unwrap_or_else(|_| "less".into());
-    if !enabled || !std::io::stdout().is_terminal() || pager.trim().is_empty() || pager.trim() == "cat" {
+    let Some(pager) = pager(enabled) else {
         print!("{text}");
         return Ok(());
-    }
+    };
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(&pager).stdin(std::process::Stdio::piped());
     if std::env::var_os("LESS").is_none() {
@@ -308,12 +320,24 @@ async fn pick_ledger(c: &mut Client, derivation: Derivation, count: u32) -> Resu
 pub async fn unlock(paths: &Paths, target: &str) -> Result<()> {
     let password = password(&format!("Password for {target}"))?;
     let mut client = client(paths).await?;
-    let addresses = client
+    let unlocked = client
         .call("unlock", json!({ "target": target, "password": password }))
         .await
         .map_err(control)?;
-    for address in addresses.as_array().into_iter().flatten() {
-        println!("unlocked {}", address.as_str().unwrap_or_default());
+    match unlocked["addresses"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        [address] => println!("unlocked {}", address.as_str().unwrap_or_default()),
+        addresses => {
+            let kind = match unlocked["source"].as_str() {
+                Some("frame-seed") => "seed",
+                Some("frame-ring") => "ring",
+                _ => "keystore",
+            };
+            println!(
+                "unlocked {kind} {} ({} accounts)",
+                unlocked["unit"].as_str().unwrap_or_default(),
+                addresses.len()
+            );
+        }
     }
     let address = client.call("select", json!({ "target": target })).await.map_err(control)?;
     println!("selected {}", address.as_str().unwrap_or_default());

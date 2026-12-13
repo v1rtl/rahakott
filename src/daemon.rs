@@ -295,7 +295,7 @@ impl Daemon {
         self.keyring.lock().unwrap().views(selected)
     }
 
-    pub async fn unlock(&self, target: &str, password: String) -> Result<Vec<Address>, ControlError> {
+    pub async fn unlock(&self, target: &str, password: String) -> Result<Value, ControlError> {
         self.rescan();
         let unit = self.keyring.lock().unwrap().resolve(target)?;
         let signers = decrypt(unit.clone(), password).await?;
@@ -309,7 +309,7 @@ impl Daemon {
         }
         self.keyring.lock().unwrap().insert(signers);
         tracing::info!(unit = unit.label(), ?addresses, "unlocked");
-        Ok(addresses)
+        Ok(json!({ "unit": unit.label(), "source": unit.source(), "addresses": addresses }))
     }
 
     pub fn lock(&self, target: Option<&str>) -> Result<Vec<Address>, ControlError> {
