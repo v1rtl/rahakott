@@ -16,7 +16,7 @@ use crate::{
     daemon::ControlError,
     ledger::Derivation,
     queue::{Item, QueueEvent, now_secs},
-    screen::{ChainResult, Outcome, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
+    screen::{ChainResult, Outcome, Progress, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
     tx::FeeOverrides,
 };
 
@@ -758,6 +758,15 @@ mod tests {
     }
 
     #[test]
+    fn names_what_a_screen_waits_on() {
+        let running = |names: &[&str]| in_flight(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(running(&[]), "");
+        assert_eq!(running(&["Gnosis", "CoW"]), "Gnosis, CoW");
+        assert_eq!(running(&["Gnosis", "CoW", "Across"]), "Gnosis, CoW, Across");
+        assert_eq!(running(&["Gnosis", "CoW", "Across", "Base", "Safe on Ethereum"]), "Gnosis, CoW, Across +2");
+    }
+
+    #[test]
     fn screen_lines() {
         console::set_colors_enabled(false);
         let report = |value: Value| -> Report { serde_json::from_value(value).unwrap() };
@@ -906,8 +915,38 @@ pub async fn screen(paths: &Paths, account: Option<&str>, all: bool, as_json: bo
 
     let mut reports: Vec<Report> = vec![];
     let mut warned = false;
-    for target in targets {
-        let report = c.call("screen", json!({ "account": target })).await.map_err(control)?;
+    // A progress bar while each screen runs, replaced by its line; never in output for programs.
+    let show = !as_json && std::io::stdout().is_terminal();
+    let count = targets.len();
+    for (i, target) in targets.into_iter().enumerate() {
+        let prefix = if all { format!("{}/{count} ", i + 1) } else { String::new() };
+        let bar = show.then(|| screen_bar(prefix));
+        let mut running: Vec<String> = vec![];
+        let params = json!({ "account": target, "progress": show });
+        let report = c
+            .call_with_progress("screen", params, |event| {
+                let (Some(bar), Ok(event)) = (&bar, serde_json::from_value::<Progress>(event)) else { return };
+                match event {
+                    Progress::Planned { tasks } => {
+                        if bar.is_hidden() {
+                            bar.set_draw_target(indicatif::ProgressDrawTarget::stdout());
+                            bar.enable_steady_tick(std::time::Duration::from_millis(100));
+                        }
+                        bar.inc_length(tasks as u64);
+                    }
+                    Progress::Started { task } => running.push(task),
+                    Progress::Finished { task } => {
+                        running.retain(|t| *t != task);
+                        bar.inc(1);
+                    }
+                }
+                bar.set_message(in_flight(&running));
+            })
+            .await
+            .map_err(control)?;
+        if let Some(bar) = bar {
+            bar.finish_and_clear();
+        }
         let report: Report = serde_json::from_value(report)?;
         if all && !warned && report.chains.iter().any(|r| r.public_rpc) {
             eprintln!(
@@ -938,6 +977,28 @@ pub async fn screen(paths: &Paths, account: Option<&str>, all: bool, as_json: bo
         return Ok(inconclusive.exit_code());
     }
     Ok(code)
+}
+
+fn screen_bar(prefix: String) -> indicatif::ProgressBar {
+    let style = indicatif::ProgressStyle::with_template("{prefix}{spinner} [{bar:24}] {pos}/{len} {wide_msg}")
+        .expect("valid template")
+        .progress_chars("=> ");
+    // Hidden until the daemon says how many tasks there are; a bar with none draws full.
+    indicatif::ProgressBar::with_draw_target(Some(0), indicatif::ProgressDrawTarget::hidden())
+        .with_style(style)
+        .with_prefix(prefix)
+        // Cleared even when an error ends the screen early.
+        .with_finish(indicatif::ProgressFinish::AndClear)
+}
+
+/// The chains and services a screen is still waiting on, the first few by name.
+fn in_flight(running: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let names = running.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match running.len().checked_sub(SHOWN) {
+        Some(more) if more > 0 => format!("{names} +{more}"),
+        _ => names,
+    }
 }
 
 fn screen_line(report: &Report) -> String {

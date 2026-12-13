@@ -331,13 +331,14 @@ pub fn delegation(code: &[u8]) -> Option<Address> {
 
 /// Screens `account` on every configured chain. Chains dapps added aren't asked: their RPCs are
 /// the dapp's choice, both for who learns the address and for whether the answer can be trusted.
-pub async fn screen(d: &Daemon, account: Address) -> Report {
+pub async fn screen(d: &Daemon, account: Address, report: &Reporter) -> Report {
     let tracked = d.state.lock().unwrap().tokens.clone();
     let chains: Vec<_> = d
         .config
         .chains()
         .map(|(id, c)| (id, c.name.clone(), c.symbol.clone(), d.config.uses_public_rpc(id)))
         .collect();
+    report.planned(chains.len());
     let mut results = join_all(chains.into_iter().map(|(chain_id, name, symbol, public_rpc)| {
         let mut tokens: Vec<(String, Address)> = PERMIT_TOKENS
             .iter()
@@ -350,17 +351,22 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
             }
         }
         async move {
-            let outcome = match d.provider(chain_id) {
-                Ok(provider) => check(&provider, account, symbol, &tokens, chain_id).await,
-                Err(err) => Outcome::Unreachable { error: err.message },
-            };
-            ChainResult { chain_id, name, public_rpc, outcome, safe: None }
+            let outcome = report.step(name.clone(), async {
+                match d.provider(chain_id) {
+                    Ok(provider) => check(&provider, account, symbol, &tokens, chain_id).await,
+                    Err(err) => Outcome::Unreachable { error: err.message },
+                }
+            });
+            ChainResult { chain_id, name, public_rpc, outcome: outcome.await, safe: None }
         }
     }))
     .await;
     // Off-chain signatures can only change a verdict the chains haven't already decided.
     let mut relayers = vec![];
     if !matches!(verdict(&results, &[]), Verdict::Used | Verdict::Contract) {
+        let safe_chains = results.iter().filter(|r| SAFE_SERVICES.iter().any(|(id, _)| *id == r.chain_id)).count();
+        // The gateway, each chain's Safe Transaction Service, and the three relayers.
+        report.planned(1 + safe_chains + 3);
         let http = reqwest::Client::builder()
             .timeout(SCREEN_TIMEOUT)
             .user_agent(concat!("rahakott/", env!("CARGO_PKG_VERSION")))
@@ -371,7 +377,8 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
         let budget = AtomicUsize::new(SAFE_SCAN_REQUESTS);
         let safes = async {
             // Without the gateway, each chain's Transaction Service is asked who owns what.
-            let owned = gateway_safes(&http, account)
+            let owned = report
+                .step("Safe Client Gateway".into(), gateway_safes(&http, account))
                 .await
                 .inspect_err(|err| tracing::debug!(%err, "asking each Safe Transaction Service instead"))
                 .ok();
@@ -381,7 +388,8 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
                 let (http, budget) = (&http, &budget);
                 async move {
                     let base = format!("{SAFE_API}/{}/api", service?);
-                    let outcome = safe_check(http, &base, account, owned, budget).await;
+                    let check = safe_check(http, &base, account, owned, budget);
+                    let outcome = report.step(format!("Safe on {}", r.name), check).await;
                     Some(outcome.unwrap_or_else(|error| SafeOutcome::Unreachable { error }))
                 }
             }))
@@ -390,9 +398,9 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
         let chain_ids: Vec<u64> = results.iter().map(|r| r.chain_id).collect();
         let (safes, cow, uniswapx, across) = tokio::join!(
             safes,
-            cow_check(&http, account, &chain_ids),
-            uniswapx_check(&http, account),
-            across_check(&http, account),
+            report.step("CoW".into(), cow_check(&http, account, &chain_ids)),
+            report.step("UniswapX".into(), uniswapx_check(&http, account)),
+            report.step("Across".into(), across_check(&http, account)),
         );
         for (result, safe) in results.iter_mut().zip(safes) {
             result.safe = safe;
@@ -807,6 +815,29 @@ mod tests {
     fn contract_wins() {
         let results = [chain("Ethereum", signed()), chain("Gnosis", Outcome::Contract)];
         assert_eq!(verdict(&results, &[]), Verdict::Contract);
+    }
+
+    #[tokio::test]
+    async fn reporter_brackets_each_step() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let report = Reporter::new(sender);
+        report.planned(2);
+        assert_eq!(report.step("Gnosis".into(), async { 7 }).await, 7);
+        drop(report);
+        let mut seen = vec![];
+        while let Some(event) = events.recv().await {
+            seen.push(serde_json::to_value(event).unwrap());
+        }
+        assert_eq!(
+            seen,
+            [
+                serde_json::json!({ "event": "planned", "tasks": 2 }),
+                serde_json::json!({ "event": "started", "task": "Gnosis" }),
+                serde_json::json!({ "event": "finished", "task": "Gnosis" }),
+            ]
+        );
+        // Nobody listening is fine.
+        assert_eq!(Reporter::default().step("Base".into(), async { 1 }).await, 1);
     }
 
     #[test]

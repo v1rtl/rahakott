@@ -92,13 +92,46 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 }
             }
         }
-        let res = match call(&d, req).await {
+        let res = if req.method == "screen" && req.params["progress"] == true {
+            // `{"progress": …}` lines go out while the screen runs, then the response.
+            let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+            let screening = screen_account(&d, &req.params, screen::Reporter::new(sender));
+            tokio::pin!(screening);
+            let res = loop {
+                tokio::select! {
+                    res = &mut screening => break res,
+                    Some(event) = progress.recv() => {
+                        write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
+                    }
+                }
+            };
+            while let Ok(event) = progress.try_recv() {
+                write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
+            }
+            res
+        } else {
+            call(&d, req).await
+        };
+        let res = match res {
             Ok(result) => Response { result: Some(result), error: None },
             Err(error) => Response { result: None, error: Some(error) },
         };
         write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
     }
     Ok(())
+}
+
+async fn screen_account(d: &Arc<Daemon>, params: &Value, report: screen::Reporter) -> Result<Value, ControlError> {
+    #[derive(Deserialize)]
+    struct Account {
+        account: Option<String>,
+    }
+    let Account { account } = param(params)?;
+    let account = match account {
+        Some(input) => d.ens.address(d, &input).await?,
+        None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
+    };
+    Ok(json!(screen::screen(d, account, &report).await))
 }
 
 fn param<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, ControlError> {
@@ -301,18 +334,7 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             assets["account"] = json!(account);
             Ok(assets)
         }
-        "screen" => {
-            #[derive(Deserialize)]
-            struct Account {
-                account: Option<String>,
-            }
-            let Account { account } = param(p)?;
-            let account = match account {
-                Some(input) => d.ens.address(d, &input).await?,
-                None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
-            };
-            Ok(json!(screen::screen(d, account).await))
-        }
+        "screen" => screen_account(d, p, screen::Reporter::default()).await,
         "safe_list" => {
             let safes: Vec<Value> = d
                 .safes()
@@ -449,14 +471,32 @@ impl Client {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ControlError> {
+        self.call_with_progress(method, params, |_| {}).await
+    }
+
+    /// Like `call`, handing each `{"progress": …}` line the daemon sends before its response to
+    /// `on_progress`.
+    pub async fn call_with_progress(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_progress: impl FnMut(Value),
+    ) -> Result<Value, ControlError> {
         let req = serde_json::to_string(&Request { method: method.into(), params }).unwrap();
         let io = |e: std::io::Error| ControlError::new(e.to_string());
         self.write.write_all(format!("{req}\n").as_bytes()).await.map_err(io)?;
-        let line = self.next_line().await?;
-        let res: Response = serde_json::from_str(&line).map_err(|e| ControlError::new(e.to_string()))?;
-        match (res.result, res.error) {
-            (_, Some(error)) => Err(error),
-            (result, None) => Ok(result.unwrap_or(Value::Null)),
+        loop {
+            let line = self.next_line().await?;
+            let mut value: Value = serde_json::from_str(&line).map_err(|e| ControlError::new(e.to_string()))?;
+            if let Some(progress) = value.get_mut("progress") {
+                on_progress(progress.take());
+                continue;
+            }
+            let res: Response = serde_json::from_value(value).map_err(|e| ControlError::new(e.to_string()))?;
+            return match (res.result, res.error) {
+                (_, Some(error)) => Err(error),
+                (result, None) => Ok(result.unwrap_or(Value::Null)),
+            };
         }
     }
 
