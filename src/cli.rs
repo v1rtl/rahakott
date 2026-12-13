@@ -12,6 +12,7 @@ use crate::{
     config::Paths,
     control::Client,
     daemon::ControlError,
+    ledger::Derivation,
     queue::{Item, QueueEvent, now_secs},
     tx::FeeOverrides,
 };
@@ -115,6 +116,7 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
     let mut hidden: std::collections::BTreeMap<String, usize> = Default::default();
     for a in &accounts {
         let unit = a["unit"].as_str().unwrap_or_default().to_owned();
+        let source = a["source"].as_str().unwrap_or_default();
         let index = a["index"].as_u64();
         if !all && index.is_some_and(|i| i >= 3) && !a["selected"].as_bool().unwrap_or(false) {
             *hidden.entry(unit).or_default() += 1;
@@ -125,15 +127,91 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
             None => "(address unknown until first unlock)".into(),
         };
         let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
-        let lock = if a["unlocked"].as_bool().unwrap_or(false) { "unlocked" } else { "locked" };
+        let status = match () {
+            _ if source == "ledger" => "device",
+            _ if a["unlocked"].as_bool().unwrap_or(false) => "unlocked",
+            _ => "locked",
+        };
         let index = index.map(|i| format!(" #{i}")).unwrap_or_default();
         let ens = a["ens"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
-        println!("{marker} {address:<42}  {lock:<8}  {unit}{index}  ({}){ens}", a["source"].as_str().unwrap_or_default());
+        println!("{marker} {address:<42}  {status:<8}  {unit}{index}  ({source}){ens}");
     }
     for (unit, n) in hidden {
         println!("  … {n} more addresses in {unit} (use --all)");
     }
     Ok(())
+}
+
+#[derive(Subcommand)]
+pub enum LedgerCommand {
+    /// Add accounts from the connected Ledger. Without indices or --path, pick from its first
+    /// addresses.
+    Add {
+        /// Account indices on the derivation path.
+        indices: Vec<u32>,
+        #[arg(long, value_enum, default_value_t = Derivation::Live)]
+        derivation: Derivation,
+        /// A derivation path to add instead, e.g. m/44'/60'/0'/0/7.
+        #[arg(long, conflicts_with = "indices")]
+        path: Option<String>,
+        /// How many addresses to pick from.
+        #[arg(long, default_value_t = 5)]
+        count: u32,
+    },
+    /// Forget a Ledger account, by address or label (e.g. ledger:live/0).
+    Remove { target: String },
+}
+
+pub async fn ledger(paths: &Paths, cmd: LedgerCommand) -> Result<()> {
+    let mut c = client(paths).await?;
+    match cmd {
+        LedgerCommand::Add { indices, derivation, path, count } => {
+            let paths = match (path, indices.is_empty()) {
+                (Some(path), _) => vec![path],
+                (None, false) => indices.iter().map(|&i| derivation.path(i)).collect(),
+                (None, true) => match pick_ledger(&mut c, derivation, count).await? {
+                    Some(paths) => paths,
+                    None => return Ok(()),
+                },
+            };
+            if paths.is_empty() {
+                println!("nothing added");
+                return Ok(());
+            }
+            let added = c.call("ledger_add", json!({ "paths": paths })).await.map_err(control)?;
+            for a in added.as_array().into_iter().flatten() {
+                println!("added {}  {}", a["address"].as_str().unwrap_or_default(), a["label"].as_str().unwrap_or_default());
+            }
+        }
+        LedgerCommand::Remove { target } => {
+            let removed = c.call("ledger_remove", json!({ "target": target })).await.map_err(control)?;
+            println!("removed {}  {}", removed["address"].as_str().unwrap_or_default(), removed["label"].as_str().unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+/// Reads the first `count` addresses from the Ledger and lets the user tick the ones to add.
+async fn pick_ledger(c: &mut Client, derivation: Derivation, count: u32) -> Result<Option<Vec<String>>> {
+    if !std::io::stdin().is_terminal() {
+        bail!("pass account indices or --path when stdin isn't a terminal");
+    }
+    let paths: Vec<String> = (0..count).map(|i| derivation.path(i)).collect();
+    eprintln!("reading {count} addresses from the Ledger…");
+    let found = c.call("ledger_addresses", json!({ "paths": paths })).await.map_err(control)?;
+    let found = found.as_array().cloned().unwrap_or_default();
+    let labels: Vec<String> = found
+        .iter()
+        .map(|a| {
+            let added = if a["added"].as_bool().unwrap_or(false) { "  (added)" } else { "" };
+            format!("{}  {}{added}", a["address"].as_str().unwrap_or_default(), a["label"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let picked = dialoguer::MultiSelect::new()
+        .with_prompt("Add which accounts? (space to tick, enter to add)")
+        .items(&labels)
+        .interact_opt()?;
+    Ok(picked.map(|picked| picked.into_iter().map(|i| found[i]["path"].as_str().unwrap_or_default().to_owned()).collect()))
 }
 
 pub async fn unlock(paths: &Paths, target: &str) -> Result<()> {
@@ -379,6 +457,9 @@ async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &FeeOve
     if preview["needsPassword"].as_bool().unwrap_or(false) {
         let account = item.account.map(|a| a.to_string()).unwrap_or_default();
         password_value = Some(password(&format!("Password for {account}"))?);
+    }
+    if preview["ledger"].as_bool().unwrap_or(false) {
+        eprintln!("confirm on your Ledger…");
     }
     let result = c
         .call("queue_approve", json!({ "id": id, "overrides": overrides, "password": password_value, "force": force }))

@@ -19,7 +19,6 @@ use alloy::{
         TransactionRequest,
         state::{AccountOverride, StateOverridesBuilder},
     },
-    signers::{Signer, local::PrivateKeySigner},
     sol,
     sol_types::{SolCall, SolValue},
 };
@@ -29,6 +28,7 @@ use crate::{
     daemon::Daemon,
     decode::{DecodedCall, contract_label},
     rpc::RpcError,
+    signer::WalletSigner,
     tx::{self, FeeOverrides, PreparedTx, Simulation, eth},
 };
 
@@ -312,7 +312,7 @@ pub async fn submit(
     d: &Arc<Daemon>,
     batch: PreparedBatch,
     overrides: &FeeOverrides,
-    signer: PrivateKeySigner,
+    signer: WalletSigner,
 ) -> Result<Value, String> {
     if batch.mode == Mode::Sequential && overrides.gas_limit.is_some() {
         return Err("--gas-limit doesn't apply to sequential batches; each call is estimated".into());
@@ -325,7 +325,7 @@ pub async fn submit(
                 // The sender's own nonce is bumped before authorizations are processed.
                 let nonce = tx.request.nonce.ok_or("missing nonce")? + 1;
                 let auth = Authorization { chain_id: U256::from(batch.chain_id), address: executor, nonce };
-                let sig = signer.sign_hash(&auth.signature_hash()).await.map_err(|e| e.to_string())?;
+                let sig = signer.sign_authorization(&auth).await.map_err(|e| e.to_string())?;
                 tx.request.authorization_list = Some(vec![auth.into_signed(sig)]);
             }
             let raw = tx::sign(&tx, signer).await?;
@@ -361,7 +361,7 @@ async fn run_sequential(
     d: Arc<Daemon>,
     batch: PreparedBatch,
     template: TransactionRequest,
-    signer: PrivateKeySigner,
+    signer: WalletSigner,
     provider: DynProvider,
 ) {
     let wallet = EthereumWallet::from(signer);

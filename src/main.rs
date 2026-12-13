@@ -9,11 +9,13 @@ mod decode;
 mod ens;
 mod keyring;
 mod keystore;
+mod ledger;
 mod privacypools;
 mod queue;
 mod rpc;
 mod safe;
 mod server;
+mod signer;
 mod state;
 mod subscriptions;
 mod tx;
@@ -55,7 +57,7 @@ enum Command {
     Daemon,
     /// Show daemon status.
     Status,
-    /// List accounts from Foundry and Frame keystores.
+    /// List accounts from Foundry and Frame keystores and added Ledger accounts.
     Accounts {
         /// Show every address of Frame seed signers.
         #[arg(long)]
@@ -65,6 +67,14 @@ enum Command {
     },
     /// Unlock a keystore and select it: an address, a Foundry keystore name, or a Frame signer id prefix.
     Unlock { target: String },
+    /// Add or remove Ledger accounts.
+    Ledger {
+        #[command(subcommand)]
+        command: cli::LedgerCommand,
+    },
+    /// Drives the Ledger for the daemon: one request on stdin, one response on stdout.
+    #[command(hide = true)]
+    LedgerHelper,
     /// Lock a keystore, or every unlocked key.
     Lock { target: Option<String> },
     /// Select the account dapps see.
@@ -132,6 +142,8 @@ async fn main() -> Result<()> {
         Command::Status => cli::status(&paths).await,
         Command::Accounts { all, json } => cli::accounts(&paths, all, json).await,
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
+        Command::Ledger { command } => cli::ledger(&paths, command).await,
+        Command::LedgerHelper => ledger::helper().await,
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
         Command::Connect { origin } => cli::connect(&paths, &origin).await,

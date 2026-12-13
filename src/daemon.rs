@@ -7,7 +7,7 @@ use std::{
 use alloy::{
     primitives::{Address, Bytes},
     providers::{DynProvider, Provider, ProviderBuilder, WsConnect},
-    signers::{Signer, local::PrivateKeySigner},
+    signers::local::PrivateKeySigner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -21,8 +21,10 @@ use crate::{
     ens::Ens,
     verified::{Etherscan, Sourcify, Verified},
     keyring::{AccountView, Keyring, Unit},
+    ledger::{self, LedgerAccount, LedgerProxy},
     queue::{NewItem, Payload, Queue, Waiter},
     rpc::{self, RpcError},
+    signer::WalletSigner,
     state::{OriginState, State},
     tx::{self, FeeOverrides, eth},
 };
@@ -131,11 +133,15 @@ impl Daemon {
     }
 
     pub fn rescan(&self) {
-        let foundry_addresses = self.state.lock().unwrap().foundry_addresses.clone();
+        let (foundry_addresses, ledger_accounts) = {
+            let state = self.state.lock().unwrap();
+            (state.foundry_addresses.clone(), state.ledger_accounts.clone())
+        };
         self.keyring.lock().unwrap().rescan(
             &self.config.foundry_dirs(),
             self.config.frame_dir().as_ref(),
             &foundry_addresses,
+            &ledger_accounts,
         );
     }
 
@@ -324,6 +330,7 @@ impl Daemon {
                         ))
                     })?,
                     Unit::Frame(s) => s.addresses[0],
+                    Unit::Ledger(a) => a.address,
                 }
             }
         };
@@ -376,10 +383,17 @@ impl Daemon {
         self.emit(WalletEvent::AccountsChanged);
     }
 
-    /// The signing key for an account: the unlocked one, or a one-off decrypt with `password`.
-    async fn signer(&self, address: Address, password: Option<String>) -> Result<PrivateKeySigner, ControlError> {
-        if let Some(signer) = self.keyring.lock().unwrap().signer(address) {
-            return Ok(signer);
+    /// The signer for an account: its Ledger, the unlocked key, or a one-off decrypt with
+    /// `password`.
+    async fn signer(&self, address: Address, password: Option<String>) -> Result<WalletSigner, ControlError> {
+        {
+            let keyring = self.keyring.lock().unwrap();
+            if let Some(account) = keyring.ledger(address) {
+                return Ok(WalletSigner::Ledger(LedgerProxy { account }));
+            }
+            if let Some(signer) = keyring.signer(address) {
+                return Ok(WalletSigner::Local(signer));
+            }
         }
         let Some(password) = password else {
             return Err(ControlError { code: ControlError::LOCKED, message: format!("{address} is locked") });
@@ -395,7 +409,55 @@ impl Daemon {
             .await?
             .into_iter()
             .find(|s| s.address() == address)
+            .map(WalletSigner::Local)
             .ok_or_else(|| ControlError::new(format!("keystore doesn't hold {address}")))
+    }
+
+    // ---- ledger ----
+
+    /// The addresses the connected Ledger derives at `paths`, with whether each is added.
+    pub async fn ledger_addresses(&self, paths: Vec<String>) -> Result<Vec<(LedgerAccount, bool)>, ControlError> {
+        for path in &paths {
+            ledger::validate_path(path)?;
+        }
+        let addresses = ledger::addresses(paths.clone()).await?;
+        let state = self.state.lock().unwrap();
+        Ok(paths
+            .into_iter()
+            .zip(addresses)
+            .map(|(path, address)| {
+                let added = state.ledger_accounts.iter().any(|a| a.path == path);
+                (LedgerAccount { address, path }, added)
+            })
+            .collect())
+    }
+
+    /// Reads the addresses at `paths` from the connected Ledger and remembers them.
+    pub async fn ledger_add(&self, paths: Vec<String>) -> Result<Vec<LedgerAccount>, ControlError> {
+        let accounts: Vec<LedgerAccount> = self.ledger_addresses(paths).await?.into_iter().map(|(a, _)| a).collect();
+        {
+            let mut state = self.state.lock().unwrap();
+            for account in &accounts {
+                if !state.ledger_accounts.iter().any(|a| a.path == account.path) {
+                    state.ledger_accounts.push(account.clone());
+                }
+            }
+        }
+        self.save_state();
+        self.rescan();
+        Ok(accounts)
+    }
+
+    /// Forgets a Ledger account, given by address or label.
+    pub fn ledger_remove(&self, target: &str) -> Result<LedgerAccount, ControlError> {
+        self.rescan();
+        let Unit::Ledger(account) = self.keyring.lock().unwrap().resolve(target)? else {
+            return Err(ControlError::new(format!("{target} isn't a Ledger account")));
+        };
+        self.state.lock().unwrap().ledger_accounts.retain(|a| a.path != account.path);
+        self.save_state();
+        self.rescan();
+        Ok(account)
     }
 
     // ---- tokens ----
@@ -442,7 +504,13 @@ impl Daemon {
         } else {
             self.queue.claim(params.id)?
         };
-        let result = self.approve_inner(&params, payload).await;
+        let mut result = self.approve_inner(&params, payload).await;
+        if params.dry_run
+            && let Ok((_, preview)) = &mut result
+            && item.account.is_some_and(|a| self.keyring.lock().unwrap().ledger(a).is_some())
+        {
+            preview["ledger"] = json!(true);
+        }
         if !params.dry_run {
             match &result {
                 Ok((value, _)) => {
@@ -472,7 +540,7 @@ impl Daemon {
             Payload::Transaction(tx) => self.approve_tx(params, *tx).await,
             Payload::Calls(batch) => self.approve_batch(params, *batch).await,
             Payload::Sign { address, message } => {
-                let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
+                let needs_password = self.keyring.lock().unwrap().needs_password(address);
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": needs_password })));
                 }
@@ -482,13 +550,13 @@ impl Daemon {
                 Ok((json!(sig), json!({ "signature": sig })))
             }
             Payload::TypedData { address, data } => {
-                let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
+                let needs_password = self.keyring.lock().unwrap().needs_password(address);
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": needs_password })));
                 }
                 let signer = self.signer(address, params.password.clone()).await.map_err(err)?;
                 let sig = signer
-                    .sign_dynamic_typed_data(&data)
+                    .sign_typed_data(&data)
                     .await
                     .map_err(|e| err(ControlError::new(e.to_string())))?;
                 let sig = Bytes::from(sig.as_bytes().to_vec());
@@ -553,7 +621,7 @@ impl Daemon {
             preview_batch.tx = edited;
             let mut details = preview_batch.details();
             self.ens.annotate(self, batch.chain_id, &mut details).await;
-            let needs_password = !self.keyring.lock().unwrap().is_unlocked(batch.from);
+            let needs_password = self.keyring.lock().unwrap().needs_password(batch.from);
             return Ok((Value::Null, json!({
                 "changes": changes,
                 "warnings": warnings,
@@ -623,7 +691,7 @@ impl Daemon {
         }
         let mut details = tx.details();
         self.ens.annotate(self, tx.chain_id, &mut details).await;
-        let needs_password = !self.keyring.lock().unwrap().is_unlocked(from);
+        let needs_password = self.keyring.lock().unwrap().needs_password(from);
         let preview = json!({
             "changes": changes,
             "notes": notes,

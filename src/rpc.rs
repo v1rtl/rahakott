@@ -449,6 +449,13 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         details.push(("⚠ chain".into(), format!("domain chain {chain} differs from the active chain {}", ctx.chain_id)));
     }
     details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default()));
+    // A Ledger shows these two hashes instead of the fields.
+    if d.keyring.lock().unwrap().ledger(address).is_some()
+        && let Ok(message_hash) = typed.hash_struct()
+    {
+        details.push(("domain hash".into(), typed.domain.separator().to_string()));
+        details.push(("message hash".into(), message_hash.to_string()));
+    }
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
 
     let waiter = d.push(NewItem {

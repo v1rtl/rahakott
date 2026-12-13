@@ -8,7 +8,7 @@ use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{assets::Token, config::ChainConfig};
+use crate::{assets::Token, config::ChainConfig, ledger::LedgerAccount};
 
 /// Everything the daemon remembers between runs. Holds no secrets.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -22,6 +22,8 @@ pub struct State {
     pub known_extensions: BTreeMap<String, bool>,
     /// Foundry keystores don't store the address, so it's recorded after the first unlock.
     pub foundry_addresses: BTreeMap<PathBuf, Address>,
+    /// Accounts added with `rahakott ledger add`.
+    pub ledger_accounts: Vec<LedgerAccount>,
     /// Chains added through `wallet_addEthereumChain`.
     pub custom_chains: BTreeMap<u64, ChainConfig>,
     /// Tracked ERC-20 tokens: chain -> token address -> metadata.

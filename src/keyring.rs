@@ -7,16 +7,20 @@ use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::keystore::{
-    foundry::{self, FoundryKeystore},
-    frame::{self, FrameSigner, SignerKind},
+use crate::{
+    keystore::{
+        foundry::{self, FoundryKeystore},
+        frame::{self, FrameSigner, SignerKind},
+    },
+    ledger::LedgerAccount,
 };
 
-/// A file that's unlocked as a whole: a Foundry keystore or a Frame signer.
+/// A file that's unlocked as a whole (a Foundry keystore or a Frame signer), or a Ledger account.
 #[derive(Debug, Clone)]
 pub enum Unit {
     Foundry(FoundryKeystore),
     Frame(FrameSigner),
+    Ledger(LedgerAccount),
 }
 
 impl Unit {
@@ -24,6 +28,7 @@ impl Unit {
         match self {
             Self::Foundry(k) => format!("foundry:{}", k.name),
             Self::Frame(s) => format!("frame:{}", &s.id[..s.id.len().min(8)]),
+            Self::Ledger(a) => a.label(),
         }
     }
 
@@ -34,6 +39,7 @@ impl Unit {
                 let id = target.strip_prefix("frame:").unwrap_or(target);
                 id.len() >= 4 && s.id.starts_with(id)
             }
+            Self::Ledger(a) => self.label() == target || target.strip_prefix("ledger:").unwrap_or(target) == a.path,
         }
     }
 
@@ -50,6 +56,7 @@ impl Unit {
                 Ok(vec![signer])
             }
             Self::Frame(s) => s.unlock(password),
+            Self::Ledger(a) => bail!("{} is a Ledger account; it signs on the device, so there's nothing to unlock", a.label()),
         }
     }
 }
@@ -77,6 +84,7 @@ impl Keyring {
         foundry_dirs: &[PathBuf],
         frame_dir: Option<&PathBuf>,
         foundry_addresses: &BTreeMap<PathBuf, Address>,
+        ledger_accounts: &[LedgerAccount],
     ) {
         let mut units: Vec<Unit> = foundry::scan(foundry_dirs)
             .into_iter()
@@ -88,6 +96,7 @@ impl Keyring {
         if let Some(dir) = frame_dir {
             units.extend(frame::scan(dir).into_iter().map(Unit::Frame));
         }
+        units.extend(ledger_accounts.iter().cloned().map(Unit::Ledger));
         self.units = units;
     }
 
@@ -122,6 +131,14 @@ impl Keyring {
                         });
                     }
                 }
+                Unit::Ledger(a) => views.push(AccountView {
+                    address: Some(a.address),
+                    unit: unit.label(),
+                    source: "ledger",
+                    index: None,
+                    unlocked: false,
+                    selected: Some(a.address) == selected,
+                }),
             }
         }
         views
@@ -147,7 +164,20 @@ impl Keyring {
         self.units.iter().find(|unit| match unit {
             Unit::Foundry(k) => k.address == Some(address),
             Unit::Frame(s) => s.addresses.contains(&address),
+            Unit::Ledger(a) => a.address == address,
         })
+    }
+
+    pub fn ledger(&self, address: Address) -> Option<LedgerAccount> {
+        match self.unit_for(address)? {
+            Unit::Ledger(a) => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether signing for `address` needs a password: it's locked and isn't a Ledger account.
+    pub fn needs_password(&self, address: Address) -> bool {
+        !self.unlocked.contains_key(&address) && self.ledger(address).is_none()
     }
 
     pub fn insert(&mut self, signers: Vec<PrivateKeySigner>) {
@@ -160,16 +190,13 @@ impl Keyring {
         self.unlocked.get(&address).cloned()
     }
 
-    pub fn is_unlocked(&self, address: Address) -> bool {
-        self.unlocked.contains_key(&address)
-    }
-
     /// Locks one unit, or everything when `unit` is `None`. Returns the addresses locked.
     pub fn lock(&mut self, unit: Option<&Unit>) -> Vec<Address> {
         let addresses: Vec<Address> = match unit {
             None => self.unlocked.keys().copied().collect(),
             Some(Unit::Foundry(k)) => k.address.into_iter().collect(),
             Some(Unit::Frame(s)) => s.addresses.clone(),
+            Some(Unit::Ledger(_)) => vec![],
         };
         addresses.into_iter().filter(|a| self.unlocked.remove(a).is_some()).collect()
     }
