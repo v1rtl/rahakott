@@ -42,6 +42,80 @@ pub struct TokenAmount {
     pub amount: String,
 }
 
+/// What a call's data does, read by every decoder: the function, an ERC20 amount, the Safe
+/// transaction an `execTransaction` runs, a Privacy Pools router call.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallView {
+    pub decoded: Option<DecodedCall>,
+    pub token: Option<TokenAmount>,
+    /// What an `execTransaction` call makes the Safe do.
+    pub safe: Option<Box<SafeExec>>,
+    /// What a Privacy Pools router call deposits or withdraws.
+    pub pool: Option<PoolCall>,
+}
+
+impl CallView {
+    /// The call for a one-line summary, most specific reading first.
+    pub fn summary(&self, symbol: &str) -> Option<String> {
+        match (&self.safe, &self.pool, &self.decoded) {
+            (Some(safe), _, _) => Some(safe.summary(symbol)),
+            (None, Some(pool), _) => Some(pool.summary()),
+            (None, None, Some(call)) => Some(call.inline()),
+            (None, None, None) => None,
+        }
+    }
+
+    /// The `function` row and what the call does; empty when the function is unknown.
+    pub fn rows(&self, symbol: &str) -> Vec<(String, String)> {
+        let mut rows = vec![];
+        let Some(call) = &self.decoded else { return rows };
+        match (&self.safe, &self.pool) {
+            (Some(safe), _) => {
+                rows.push(("function".into(), "execTransaction (Safe transaction)".into()));
+                rows.extend(safe.rows(symbol));
+            }
+            (None, Some(pool)) => {
+                rows.push(("function".into(), call.signature.split('(').next().unwrap_or_default().to_owned()));
+                rows.extend(pool.rows(symbol));
+            }
+            (None, None) => rows.push(("function".into(), call.display())),
+        }
+        if !call.alternatives.is_empty() {
+            rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
+        }
+        if let Some(token) = &self.token {
+            rows.push(("token amount".into(), format!("{} {}", token.amount, token.symbol)));
+        }
+        rows
+    }
+}
+
+/// Runs every decoder over a call to `to` with `value` and `data`.
+pub async fn inspect_call(
+    d: &Daemon,
+    provider: &DynProvider,
+    chain_id: u64,
+    to: Address,
+    value: U256,
+    data: &[u8],
+    verified: Option<&VerifiedContract>,
+) -> CallView {
+    if data.len() < 4 {
+        return CallView::default();
+    }
+    let decoded = d.sigs.decode_call(data, verified).await;
+    let token = match &decoded {
+        Some(call) => token_amount(provider, to, call).await,
+        None => None,
+    };
+    // Boxed, since the Safe's own call is read with this again.
+    let safe = Box::pin(safe::inspect(d, provider, chain_id, to, data)).await.map(Box::new);
+    let symbol = d.chain(chain_id).map(|c| c.symbol).unwrap_or_default();
+    let pool = privacypools::inspect(provider, to, data, value, &symbol).await;
+    CallView { decoded, token, safe, pool }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedTx {
     pub request: TransactionRequest,
@@ -55,12 +129,7 @@ pub struct PreparedTx {
     pub estimate: Option<u64>,
     /// Why simulation failed, if it did.
     pub simulation: Option<String>,
-    pub decoded: Option<DecodedCall>,
-    pub token: Option<TokenAmount>,
-    /// What an `execTransaction` call makes the Safe do.
-    pub safe: Option<SafeExec>,
-    /// What a Privacy Pools router call deposits or withdraws.
-    pub pool: Option<PoolCall>,
+    pub call: CallView,
     pub balance: Option<U256>,
     /// Rows saying what the transaction is for, shown before the rest (the Safe a deployment
     /// creates).
@@ -105,16 +174,11 @@ impl PreparedTx {
             _ if value.is_zero() => "deploy contract".into(),
             _ => format!("deploy contract with {} {}", eth(value), self.symbol),
         });
-        if let Some(token) = &self.token {
+        if let Some(token) = &self.call.token {
             parts.push(format!("{} {}", token.amount, token.symbol));
         }
         // Last, since a long call is cut to fit the terminal.
-        match (&self.safe, &self.pool, &self.decoded) {
-            (Some(safe), _, _) => parts.push(safe.summary(&self.symbol)),
-            (None, Some(pool), _) => parts.push(pool.summary()),
-            (None, None, Some(call)) => parts.push(call.inline()),
-            (None, None, None) => {}
-        }
+        parts.extend(self.call.summary(&self.symbol));
         parts.join(" · ")
     }
 
@@ -162,32 +226,14 @@ impl PreparedTx {
         }
         let input = r.input.input().cloned().unwrap_or_default();
         if !input.is_empty() {
-            rows.push(("contract".into(), contract_label(self.decoded.as_ref())));
-            match &self.decoded {
-                Some(call) => {
-                    match (&self.safe, &self.pool) {
-                        (Some(safe), _) => {
-                            rows.push(("function".into(), "execTransaction (Safe transaction)".into()));
-                            rows.extend(safe.rows(&self.symbol));
-                        }
-                        (None, Some(pool)) => {
-                            rows.push(("function".into(), call.signature.split('(').next().unwrap_or_default().to_owned()));
-                            rows.extend(pool.rows(&self.symbol));
-                        }
-                        (None, None) => rows.push(("function".into(), call.display())),
-                    }
-                    if !call.alternatives.is_empty() {
-                        rows.push(("⚠ ambiguous".into(), call.alternatives.join(", ")));
-                    }
-                }
-                None => rows.push((
+            rows.push(("contract".into(), contract_label(self.call.decoded.as_ref())));
+            if self.call.decoded.is_none() {
+                rows.push((
                     "function".into(),
                     format!("unknown selector {}", Bytes::copy_from_slice(&input[..input.len().min(4)])),
-                )),
+                ));
             }
-            if let Some(token) = &self.token {
-                rows.push(("token amount".into(), format!("{} {}", token.amount, token.symbol)));
-            }
+            rows.extend(self.call.rows(&self.symbol));
         }
         match &self.simulation {
             Some(reason) => rows.push(("⚠ simulation".into(), reason.clone())),
@@ -204,10 +250,10 @@ impl PreparedTx {
             "callerSet": self.caller_set,
             "estimate": self.estimate,
             "simulation": self.simulation,
-            "decoded": self.decoded,
-            "token": self.token,
-            "safe": self.safe,
-            "pool": self.pool,
+            "decoded": self.call.decoded,
+            "token": self.call.token,
+            "safe": self.call.safe,
+            "pool": self.call.pool,
             "balance": self.balance,
             "maxCost": self.max_cost(),
         })
@@ -287,21 +333,11 @@ pub async fn prepare(
     }
 
     let input = req.input.input().cloned().unwrap_or_default();
-    let decoded = match req.to {
-        Some(TxKind::Call(_)) if input.len() >= 4 => sigs.decode_call(&input, verified.as_deref()).await,
-        _ => None,
-    };
-    let token = match (&decoded, req.to) {
-        (Some(call), Some(TxKind::Call(to))) => token_amount(provider, to, call).await,
-        _ => None,
-    };
-    let safe = match req.to {
-        Some(TxKind::Call(to)) => safe::inspect(d, provider, chain_id, to, &input).await,
-        _ => None,
-    };
-    let pool = match req.to {
-        Some(TxKind::Call(to)) => privacypools::inspect(provider, to, &input, req.value.unwrap_or_default(), &symbol).await,
-        _ => None,
+    let call = match req.to {
+        Some(TxKind::Call(to)) => {
+            inspect_call(d, provider, chain_id, to, req.value.unwrap_or_default(), &input, verified.as_deref()).await
+        }
+        _ => CallView::default(),
     };
     let balance = provider.get_balance(from).await.ok();
 
@@ -314,10 +350,7 @@ pub async fn prepare(
         caller_set,
         estimate,
         simulation,
-        decoded,
-        token,
-        safe,
-        pool,
+        call,
         balance,
         context: vec![],
     })

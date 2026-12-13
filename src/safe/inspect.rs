@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     daemon::Daemon,
-    decode::{DecodedCall, contract_label},
-    tx::{TokenAmount, eth, token_amount},
+    decode::contract_label,
+    tx::{CallView, eth, inspect_call},
 };
 
 /// Safe's own MultiSend deployments (safe-global/safe-deployments v1.3.0 canonical and EIP-155,
@@ -40,8 +40,8 @@ pub struct SafeCall {
     pub to: Address,
     pub value: U256,
     pub data: Bytes,
-    pub decoded: Option<DecodedCall>,
-    pub token: Option<TokenAmount>,
+    #[serde(flatten)]
+    pub view: CallView,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,18 +162,18 @@ async fn safe_call(
     value: U256,
     data: Bytes,
 ) -> SafeCall {
-    let (decoded, token) = if data.len() >= 4 {
-        let contract = d.verified.contract(chain_id, to).await;
-        let decoded = d.sigs.decode_call(&data, contract.as_deref()).await;
-        let token = match &decoded {
-            Some(call) if operation != DELEGATECALL => token_amount(provider, to, call).await,
-            _ => None,
-        };
-        (decoded, token)
+    if data.len() < 4 {
+        return SafeCall { operation, to, value, data, view: CallView::default() };
+    }
+    let contract = d.verified.contract(chain_id, to).await;
+    let view = if operation == DELEGATECALL {
+        // The code runs as the Safe, so what it does to `to` (a token transfer, a deposit) isn't
+        // what happens; only the function is read.
+        CallView { decoded: d.sigs.decode_call(&data, contract.as_deref()).await, ..Default::default() }
     } else {
-        (None, None)
+        inspect_call(d, provider, chain_id, to, value, &data, contract.as_deref()).await
     };
-    SafeCall { operation, to, value, data, decoded, token }
+    SafeCall { operation, to, value, data, view }
 }
 
 /// MultiSend's packed encoding: per call, operation (1 byte), to (20), value (32), data length
@@ -236,11 +236,11 @@ impl SafeExec {
                 if !call.value.is_zero() {
                     summary.push_str(&format!(" with {} {symbol}", eth(call.value)));
                 }
-                if let Some(token) = &call.token {
+                if let Some(token) = &call.view.token {
                     summary.push_str(&format!(" · {} {}", token.amount, token.symbol));
                 }
-                if let Some(decoded) = &call.decoded {
-                    summary.push_str(&format!(" · {}", decoded.inline()));
+                if let Some(call) = call.view.summary(symbol) {
+                    summary.push_str(&format!(" · {call}"));
                 }
                 summary
             }
@@ -313,22 +313,16 @@ fn call_rows(rows: &mut Vec<(String, String)>, label: String, call: &SafeCall, s
     if !call.value.is_zero() {
         rows.push(("  value".into(), format!("{} {symbol}", eth(call.value))));
     }
-    if !call.data.is_empty() {
-        rows.push(("  contract".into(), contract_label(call.decoded.as_ref())));
+    if call.data.is_empty() {
+        return;
     }
-    match &call.decoded {
-        Some(decoded) => {
-            rows.push(("  function".into(), decoded.display()));
-            if !decoded.alternatives.is_empty() {
-                rows.push(("⚠ ambiguous".into(), decoded.alternatives.join(", ")));
-            }
-        }
-        None if call.data.is_empty() => {}
-        None => rows.push(("  data".into(), format!("{} bytes, unknown selector {}", call.data.len(), Bytes::copy_from_slice(&call.data[..call.data.len().min(4)])))),
+    rows.push(("  contract".into(), contract_label(call.view.decoded.as_ref())));
+    if call.view.decoded.is_none() {
+        rows.push(("  data".into(), format!("{} bytes, unknown selector {}", call.data.len(), Bytes::copy_from_slice(&call.data[..call.data.len().min(4)]))));
     }
-    if let Some(token) = &call.token {
-        rows.push(("  token amount".into(), format!("{} {}", token.amount, token.symbol)));
-    }
+    // Nested under the call; warnings stay flush so they stand out.
+    let nest = |label: String| if label.starts_with('⚠') { label } else { format!("  {label}") };
+    rows.extend(call.view.rows(symbol).into_iter().map(|(label, value)| (nest(label), value)));
 }
 
 #[cfg(test)]
