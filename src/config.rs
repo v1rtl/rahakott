@@ -59,6 +59,81 @@ fn default_symbol() -> String {
     "ETH".into()
 }
 
+/// A `[chains.<id>]` entry: overrides fields of a built-in chain, or defines a new one (which then
+/// needs `name` and `rpc`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainOverride {
+    pub name: Option<String>,
+    pub rpc: Option<String>,
+    pub ws: Option<String>,
+    pub symbol: Option<String>,
+    pub explorer: Option<String>,
+}
+
+/// Chains rahakott knows without configuration: (id, name, symbol, public RPC, explorer).
+const BUILTIN_CHAINS: &[(u64, &str, &str, &str, &str)] = &[
+    (1, "Ethereum", "ETH", "https://ethereum-rpc.publicnode.com", "https://etherscan.io"),
+    (10, "Optimism", "ETH", "https://mainnet.optimism.io", "https://optimistic.etherscan.io"),
+    (56, "BNB", "BNB", "https://bsc-dataseed.bnbchain.org", "https://bscscan.com"),
+    (100, "Gnosis", "XDAI", "https://rpc.gnosischain.com", "https://gnosisscan.io"),
+    (130, "Unichain", "ETH", "https://mainnet.unichain.org", "https://uniscan.xyz"),
+    (137, "Polygon", "POL", "https://polygon-bor-rpc.publicnode.com", "https://polygonscan.com"),
+    (324, "zkSync", "ETH", "https://mainnet.era.zksync.io", "https://era.zksync.network"),
+    (8453, "Base", "ETH", "https://mainnet.base.org", "https://basescan.org"),
+    (42161, "Arbitrum", "ETH", "https://arb1.arbitrum.io/rpc", "https://arbiscan.io"),
+    (43114, "Avalanche", "AVAX", "https://api.avax.network/ext/bc/C/rpc", "https://snowtrace.io"),
+    (59144, "Linea", "ETH", "https://rpc.linea.build", "https://lineascan.build"),
+    (534352, "Scroll", "ETH", "https://rpc.scroll.io", "https://scrollscan.com"),
+    (11155111, "Sepolia", "ETH", "https://ethereum-sepolia-rpc.publicnode.com", "https://sepolia.etherscan.io"),
+    (560048, "Hoodi", "ETH", "https://ethereum-hoodi-rpc.publicnode.com", "https://hoodi.etherscan.io"),
+    (84532, "Base Sepolia", "ETH", "https://sepolia.base.org", "https://sepolia.basescan.org"),
+    (421614, "Arbitrum Sepolia", "ETH", "https://sepolia-rollup.arbitrum.io/rpc", "https://sepolia.arbiscan.io"),
+    (11155420, "Optimism Sepolia", "ETH", "https://sepolia.optimism.io", "https://sepolia-optimism.etherscan.io"),
+];
+
+fn builtin_chains() -> BTreeMap<u64, ChainConfig> {
+    BUILTIN_CHAINS
+        .iter()
+        .map(|&(id, name, symbol, rpc, explorer)| {
+            let chain = ChainConfig {
+                name: name.into(),
+                rpc: rpc.into(),
+                ws: None,
+                symbol: symbol.into(),
+                explorer: Some(explorer.into()),
+            };
+            (id, chain)
+        })
+        .collect()
+}
+
+/// The built-in chains with the config's overrides applied.
+fn resolve_chains(overrides: &BTreeMap<String, ChainOverride>) -> Result<BTreeMap<u64, ChainConfig>> {
+    let mut chains = builtin_chains();
+    for (id, o) in overrides {
+        let id: u64 = id.parse().with_context(|| format!("chain id `{id}` is not a number"))?;
+        let chain = match chains.remove(&id) {
+            Some(c) => ChainConfig {
+                name: o.name.clone().unwrap_or(c.name),
+                rpc: o.rpc.clone().unwrap_or(c.rpc),
+                ws: o.ws.clone().or(c.ws),
+                symbol: o.symbol.clone().unwrap_or(c.symbol),
+                explorer: o.explorer.clone().or(c.explorer),
+            },
+            None => ChainConfig {
+                name: o.name.clone().with_context(|| format!("chain {id} isn't built in, so it needs a `name`"))?,
+                rpc: o.rpc.clone().with_context(|| format!("chain {id} isn't built in, so it needs an `rpc`"))?,
+                ws: o.ws.clone(),
+                symbol: o.symbol.clone().unwrap_or_else(default_symbol),
+                explorer: o.explorer.clone(),
+            },
+        };
+        chains.insert(id, chain);
+    }
+    Ok(chains)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -94,32 +169,16 @@ pub struct Config {
     pub etherscan_cache: Option<PathBuf>,
     /// Explorer API URL used for every chain instead of Etherscan's (self-hosted or Blockscout-compatible explorers).
     pub etherscan_api_url: Option<String>,
-    pub chains: BTreeMap<String, ChainConfig>,
+    /// `[chains.<id>]` entries, applied over the built-in chains.
+    #[serde(rename = "chains")]
+    pub chain_overrides: BTreeMap<String, ChainOverride>,
+    /// The built-in chains with `chain_overrides` applied.
+    #[serde(skip)]
+    pub chains: BTreeMap<u64, ChainConfig>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let mut chains = BTreeMap::new();
-        chains.insert(
-            "1".into(),
-            ChainConfig {
-                name: "Ethereum".into(),
-                rpc: "https://ethereum-rpc.publicnode.com".into(),
-                symbol: "ETH".into(),
-                explorer: Some("https://etherscan.io".into()),
-                ws: None,
-            },
-        );
-        chains.insert(
-            "11155111".into(),
-            ChainConfig {
-                name: "Sepolia".into(),
-                rpc: "https://ethereum-sepolia-rpc.publicnode.com".into(),
-                symbol: "ETH".into(),
-                explorer: Some("https://sepolia.etherscan.io".into()),
-                ws: None,
-            },
-        );
         Self {
             listen: "127.0.0.1:1248".parse().unwrap(),
             default_chain: 1,
@@ -137,14 +196,15 @@ impl Default for Config {
             etherscan_api_key: None,
             etherscan_cache: Some("~/.foundry/cache/etherscan".into()),
             etherscan_api_url: None,
-            chains,
+            chain_overrides: BTreeMap::new(),
+            chains: builtin_chains(),
         }
     }
 }
 
 impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
-        let config: Self = match std::fs::read_to_string(&paths.config) {
+        let mut config: Self = match std::fs::read_to_string(&paths.config) {
             Ok(raw) => toml::from_str(&raw)
                 .with_context(|| format!("invalid config {}", paths.config.display()))?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -153,14 +213,13 @@ impl Config {
         if !config.listen.ip().is_loopback() {
             bail!("listen address {} is not a loopback address", config.listen);
         }
-        for id in config.chains.keys() {
-            id.parse::<u64>().with_context(|| format!("chain id `{id}` is not a number"))?;
-        }
+        config.chains = resolve_chains(&config.chain_overrides)
+            .with_context(|| format!("invalid config {}", paths.config.display()))?;
         Ok(config)
     }
 
     pub fn chains(&self) -> impl Iterator<Item = (u64, &ChainConfig)> {
-        self.chains.iter().map(|(id, chain)| (id.parse().unwrap(), chain))
+        self.chains.iter().map(|(id, chain)| (*id, chain))
     }
 
     pub fn foundry_dirs(&self) -> Vec<PathBuf> {
@@ -187,6 +246,32 @@ impl Config {
 
     pub fn etherscan_cache(&self) -> Option<PathBuf> {
         self.etherscan_cache.as_deref().map(expand_tilde)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overrides(raw: &str) -> Result<BTreeMap<u64, ChainConfig>> {
+        let raw: BTreeMap<String, BTreeMap<String, ChainOverride>> = toml::from_str(raw).unwrap();
+        resolve_chains(&raw["chains"])
+    }
+
+    #[test]
+    fn overrides_apply_over_builtin_chains() {
+        let chains = overrides("[chains.42161]\nrpc = \"https://example.com\"").unwrap();
+        assert_eq!(chains[&42161].rpc, "https://example.com");
+        assert_eq!(chains[&42161].name, "Arbitrum");
+        assert_eq!(chains[&1], builtin_chains()[&1]);
+    }
+
+    #[test]
+    fn new_chains_need_a_name_and_rpc() {
+        let chains = overrides("[chains.7777]\nname = \"Dev\"\nrpc = \"http://127.0.0.1:8545\"").unwrap();
+        assert_eq!(chains[&7777].symbol, "ETH");
+        assert!(overrides("[chains.7777]\nrpc = \"http://127.0.0.1:8545\"").is_err());
+        assert!(overrides("[chains.7777]\nname = \"Dev\"").is_err());
     }
 }
 
