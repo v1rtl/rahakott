@@ -102,7 +102,10 @@ pub async fn status(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
+/// How many addresses of a Frame seed signer `accounts` shows without `--all`.
+const SEED_ADDRESSES: u64 = 10;
+
+pub async fn accounts(paths: &Paths, all: bool, as_json: bool, pager: bool) -> Result<()> {
     let accounts = client(paths).await?.call("accounts", json!({})).await.map_err(control)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&accounts)?);
@@ -113,12 +116,12 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
         println!("no keystores found");
         return Ok(());
     }
-    let mut hidden: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut out = String::new();
+    let mut hidden: std::collections::BTreeMap<&str, usize> = Default::default();
     for a in &accounts {
-        let unit = a["unit"].as_str().unwrap_or_default().to_owned();
+        let unit = a["unit"].as_str().unwrap_or_default();
         let source = a["source"].as_str().unwrap_or_default();
-        let index = a["index"].as_u64();
-        if !all && index.is_some_and(|i| i >= 3) && !a["selected"].as_bool().unwrap_or(false) {
+        if !all && a["index"].as_u64().is_some_and(|i| i >= SEED_ADDRESSES) && !a["selected"].as_bool().unwrap_or(false) {
             *hidden.entry(unit).or_default() += 1;
             continue;
         }
@@ -132,13 +135,42 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool) -> Result<()> {
             _ if a["unlocked"].as_bool().unwrap_or(false) => "unlocked",
             _ => "locked",
         };
-        let index = index.map(|i| format!(" #{i}")).unwrap_or_default();
+        let index = a["index"].as_u64().map(|i| format!(" #{i}")).unwrap_or_default();
         let ens = a["ens"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
-        println!("{marker} {address:<42}  {status:<8}  {unit}{index}  ({source}){ens}");
+        out.push_str(&format!("{marker} {address:<42}  {status:<8}  {unit}{index}  ({source}){ens}\n"));
     }
     for (unit, n) in hidden {
-        println!("  … {n} more addresses in {unit} (use --all)");
+        out.push_str(&format!("  … {n} more addresses in {unit} (--all shows them)\n"));
     }
+    page(&out, pager).await
+}
+
+/// Shows `text` through `$RAHAKOTT_PAGER` or `$PAGER` (default `less`, with `LESS=FRX` unless
+/// `LESS` is set, so a screenful prints as is), or prints it when stdout isn't a terminal.
+async fn page(text: &str, enabled: bool) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let pager = std::env::var("RAHAKOTT_PAGER").or_else(|_| std::env::var("PAGER")).unwrap_or_else(|_| "less".into());
+    if !enabled || !std::io::stdout().is_terminal() || pager.trim().is_empty() || pager.trim() == "cat" {
+        print!("{text}");
+        return Ok(());
+    }
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(&pager).stdin(std::process::Stdio::piped());
+    if std::env::var_os("LESS").is_none() {
+        cmd.env("LESS", "FRX");
+    }
+    // Ctrl-C is the pager's to handle; without a handler it would kill rahakott and leave the
+    // pager on the terminal.
+    let _sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let Ok(mut child) = cmd.spawn() else {
+        print!("{text}");
+        return Ok(());
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    // Quitting the pager early closes the pipe, which isn't an error.
+    let _ = stdin.write_all(text.as_bytes()).await;
+    drop(stdin);
+    child.wait().await?;
     Ok(())
 }
 
