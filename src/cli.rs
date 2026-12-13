@@ -5,6 +5,7 @@ use std::io::{IsTerminal, Read};
 use alloy::primitives::{U256, utils::parse_units};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
 use console::{Style, style};
 use serde_json::{Value, json};
 
@@ -20,6 +21,7 @@ use crate::{
 };
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum QueueCommand {
     /// List pending requests. In a terminal, pick one to show, approve or reject.
     List {
@@ -45,9 +47,9 @@ pub enum QueueCommand {
     Watch,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct ApproveArgs {
-    id: Option<u64>,
+    pub id: Option<u64>,
     /// EIP-1559 maxFeePerGas, e.g. `30gwei` (a bare number is gwei).
     #[arg(long, value_parser = parse_fee)]
     max_fee: Option<U256>,
@@ -64,10 +66,27 @@ pub struct ApproveArgs {
     blob_fee: Option<U256>,
     /// Don't ask for confirmation.
     #[arg(short, long)]
-    yes: bool,
+    pub yes: bool,
     /// Sign even though the transaction failed to simulate.
     #[arg(long)]
-    force: bool,
+    pub force: bool,
+    /// Safe transactions: sign with this owner (address or keystore name). Repeat for each; by
+    /// default every keystore owner still needed signs.
+    #[arg(long = "sign-with")]
+    pub sign_with: Vec<String>,
+    /// Safe transactions: execute once enough owners have signed, from this account or with
+    /// `relay` (Safe pays, where it sponsors transactions). Alone, picks a funded owner.
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto", conflicts_with = "no_execute")]
+    pub execute: Option<String>,
+    /// Safe transactions: only sign, even if that's enough to execute.
+    #[arg(long)]
+    pub no_execute: bool,
+}
+
+impl ApproveArgs {
+    pub fn new(id: u64, yes: bool) -> Self {
+        Self { id: Some(id), yes, ..Default::default() }
+    }
 }
 
 /// Parses `30gwei`, `0.5gwei`, `1ether`, `100wei`, or a bare number of gwei, into wei.
@@ -79,16 +98,16 @@ pub fn parse_fee(s: &str) -> Result<U256, String> {
     parse_units(amount.trim(), unit).map(|u| u.get_absolute()).map_err(|e| format!("invalid amount `{s}`: {e}"))
 }
 
-async fn client(paths: &Paths) -> Result<Client> {
+pub async fn client(paths: &Paths) -> Result<Client> {
     Client::connect(&paths.socket).await
 }
 
-fn control(err: ControlError) -> anyhow::Error {
+pub fn control(err: ControlError) -> anyhow::Error {
     anyhow!(err.message)
 }
 
 /// Reads a password from the terminal, or one line of stdin when it isn't a terminal.
-fn password(prompt: &str) -> Result<String> {
+pub fn password(prompt: &str) -> Result<String> {
     if std::io::stdin().is_terminal() {
         Ok(dialoguer::Password::new().with_prompt(prompt).interact()?)
     } else {
@@ -140,6 +159,7 @@ pub async fn accounts(paths: &Paths, all: bool, unlocked: bool, as_json: bool, p
         };
         let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
         let status = match () {
+            _ if source == "safe" => a["threshold"].as_str().unwrap_or("safe"),
             _ if source == "ledger" => "device",
             _ if a["unlocked"].as_bool().unwrap_or(false) => "unlocked",
             _ => "locked",
@@ -486,6 +506,9 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
                 .default(0)
                 .interact_opt()?;
             match action {
+                Some(0) if preview.get("safe").is_some() => {
+                    crate::safe::cli::submit(c, &item, &preview, &overrides, &ApproveArgs::new(id, false)).await
+                }
                 Some(0) => submit(c, &item, &preview, &overrides, false).await,
                 Some(1) => {
                     c.call("queue_reject", json!({ "id": id })).await.map_err(control)?;
@@ -507,7 +530,7 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
     }
 }
 
-async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
+pub async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
     let id = match args.id {
         Some(id) => id,
         None => match pick(&list(c).await?, "Approve which request?")? {
@@ -524,6 +547,9 @@ async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
     };
     let (item, preview) = show(c, id, &overrides).await?;
     check_simulation(&item, &preview, args.force)?;
+    if preview.get("safe").is_some() {
+        return crate::safe::cli::submit(c, &item, &preview, &overrides, &args).await;
+    }
     if !args.yes {
         if !std::io::stdin().is_terminal() {
             bail!("pass -y to approve without a terminal");
@@ -597,7 +623,7 @@ async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &FeeOve
 }
 
 /// A transaction that failed to simulate is only signed with `--force`.
-fn check_simulation(item: &Item, preview: &Value, force: bool) -> Result<()> {
+pub fn check_simulation(item: &Item, preview: &Value, force: bool) -> Result<()> {
     if preview["simulationFailed"].as_bool().unwrap_or(false) && !force {
         bail!("#{} failed to simulate; run `rahakott queue approve {} --force` to sign it anyway", item.id, item.id);
     }
@@ -670,7 +696,7 @@ fn print_item(item: &Item) {
 }
 
 /// Colours a value: strings, hex, numbers, function and struct names, and `name =` arguments.
-fn highlight(s: &str) -> String {
+pub fn highlight(s: &str) -> String {
     if !console::colors_enabled() {
         return s.to_owned();
     }
@@ -791,20 +817,18 @@ pub async fn tokens(paths: &Paths, cmd: TokensCommand) -> Result<()> {
     match cmd {
         TokensCommand::List => {
             let tokens = c.call("tokens_list", json!({})).await.map_err(control)?;
-            let tokens = tokens.as_object().cloned().unwrap_or_default();
+            let tokens = tokens.as_array().cloned().unwrap_or_default();
             if tokens.is_empty() {
                 println!("no tracked tokens");
+                return Ok(());
             }
-            for (chain, list) in tokens {
-                for (address, token) in list.as_object().into_iter().flatten() {
-                    println!(
-                        "chain {chain:<8} {address}  {:<8} {} ({} decimals)",
-                        token["symbol"].as_str().unwrap_or_default(),
-                        token["name"].as_str().unwrap_or_default(),
-                        token["decimals"]
-                    );
-                }
+            let mut table = table(&["Chain", "Symbol", "Name", "Decimals", "Address"]);
+            for t in &tokens {
+                let text = |key: &str| t[key].as_str().unwrap_or_default().to_owned();
+                table.add_row([text("chain"), text("symbol"), text("name"), t["decimals"].to_string(), text("address")]);
             }
+            table.column_mut(3).expect("decimals column").set_cell_alignment(CellAlignment::Right);
+            println!("{table}");
         }
         TokensCommand::Add { chain_id, address } => {
             let token = c.call("tokens_add", json!({ "chainId": chain_id, "address": address })).await.map_err(control)?;
@@ -825,18 +849,40 @@ pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Resu
         return Ok(());
     }
     println!("{}", assets["account"].as_str().unwrap_or_default());
+    // Each chain's native balance, then its tokens.
+    let mut rows: Vec<(u64, [String; 4])> = vec![];
     for kind in ["nativeCurrency", "erc20"] {
-        for a in assets[kind].as_array().into_iter().flatten() {
-            let token = if kind == "erc20" { format!("  {}", a["address"].as_str().unwrap_or_default()) } else { String::new() };
-            println!(
-                "  chain {:<8} {:>24} {}{token}",
-                a["chainId"],
-                a["displayBalance"].as_str().unwrap_or_default(),
-                a["symbol"].as_str().unwrap_or_default()
-            );
+        for a in assets[kind].as_array().into_iter().flatten().filter(|a| a["balance"] != "0x0") {
+            let text = |key: &str| a[key].as_str().unwrap_or_default().to_owned();
+            let token = if kind == "erc20" { text("address") } else { String::new() };
+            rows.push((a["chainId"].as_u64().unwrap_or_default(), [text("chain"), text("displayBalance"), text("symbol"), token]));
         }
     }
+    if rows.is_empty() {
+        println!("no balances");
+        return Ok(());
+    }
+    rows.sort_by_key(|(chain_id, _)| *chain_id);
+    // Right-aligned balances line up on the decimal point once their fractions are padded alike.
+    let frac = |balance: &str| balance.find('.').map_or(0, |dot| balance.len() - dot);
+    let frac_w = rows.iter().map(|(_, [_, balance, ..])| frac(balance)).max().unwrap_or_default();
+    let with_tokens = rows.iter().any(|(_, [.., token])| !token.is_empty());
+    let mut table = table(&["Chain", "Balance", "Symbol", "Token"][..if with_tokens { 4 } else { 3 }]);
+    for (_, [chain, balance, symbol, token]) in rows {
+        let balance = format!("{balance}{}", " ".repeat(frac_w - frac(&balance)));
+        let row = [chain, balance, symbol, token];
+        table.add_row(row.into_iter().take(if with_tokens { 4 } else { 3 }));
+    }
+    table.column_mut(1).expect("balance column").set_cell_alignment(CellAlignment::Right);
+    println!("{table}");
     Ok(())
+}
+
+fn table(header: &[&str]) -> Table {
+    let mut table = Table::new();
+    table.load_style(UTF8_FULL_CONDENSED.with_rounded_corners());
+    table.set_header(header.iter().map(|h| Cell::new(h).add_attribute(Attribute::Bold)));
+    table
 }
 
 /// Screens one account, or every keystore account one after another, and returns the exit code of

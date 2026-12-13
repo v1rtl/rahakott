@@ -24,7 +24,12 @@ use alloy::{
 use futures::future::join_all;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{config::NO_NATIVE_BALANCE, daemon::Daemon};
+use crate::{
+    config::NO_NATIVE_BALANCE,
+    daemon::Daemon,
+    http::{self, Gate},
+    safe::api::{BROWSER_USER_AGENT, SAFE_API, SAFE_GATE, SAFE_GATEWAY, SAFE_GATEWAY_GATE, SAFE_SERVICES},
+};
 
 sol! {
     #[sol(rpc)]
@@ -61,78 +66,6 @@ const PERMIT_TOKENS: &[(u64, &str, Address)] = &[
     (11155420, "USDC", address!("0x5fd84259d66Cd46123540766Be93DFE6D43130D7")),
 ];
 
-const SAFE_API: &str = "https://api.safe.global/tx-service";
-
-/// Safe's Client Gateway lists an owner's Safes on every chain in one request, where the
-/// Transaction Service takes one per chain at about two a second. Its firewall turns away
-/// clients that don't look like a browser.
-const SAFE_GATEWAY: &str = "https://safe-client.safe.global";
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-/// Safe Transaction Service slugs (`{SAFE_API}/<slug>`), from Safe's config service.
-const SAFE_SERVICES: &[(u64, &str)] = &[
-    (1, "eth"),
-    (10, "oeth"),
-    (50, "xdc"),
-    (56, "bnb"),
-    (100, "gno"),
-    (130, "unichain"),
-    (137, "pol"),
-    (143, "monad"),
-    (146, "sonic"),
-    (196, "okb"),
-    (204, "opbnb"),
-    (324, "zksync"),
-    (480, "wc"),
-    (677, "bot"),
-    (988, "stable"),
-    (999, "hyper"),
-    (1001, "kairos"),
-    (1672, "pharos"),
-    (1874, "wch-sepolia"),
-    (1875, "wch"),
-    (2818, "morph"),
-    (3338, "peaq"),
-    (4217, "tempo"),
-    (4221, "bradbury"),
-    (4326, "mega"),
-    (4663, "robinhood"),
-    (5000, "mantle"),
-    (5003, "mnt-sep"),
-    (5042, "arc"),
-    (8217, "kaia"),
-    (8453, "base"),
-    (9745, "plasma"),
-    (10143, "monad-testnet"),
-    (10200, "chi"),
-    (16661, "0g"),
-    (20994, "fluent-testnet"),
-    (25363, "fluent"),
-    (33002, "zero"),
-    (36900, "adi"),
-    (42161, "arb1"),
-    (42220, "celo"),
-    (42431, "tempo-moderato"),
-    (43111, "hemi"),
-    (43114, "avax"),
-    (46630, "robinhood-testnet"),
-    (57073, "ink"),
-    (59144, "linea"),
-    (80069, "bep"),
-    (80094, "berachain"),
-    (84532, "basesep"),
-    (102030, "ctc"),
-    (534352, "scr"),
-    (747474, "katana"),
-    (936485, "zenith-testnet"),
-    (5042002, "arc-testnet"),
-    (11142220, "celo-sep"),
-    (11155111, "sep"),
-    (42424242, "genlayer"),
-    (1313161554, "aurora"),
-];
-
 /// Safe Transaction Service requests a screen spends looking for a signature among the Safes the
 /// address owns, across all chains, before calling the scan incomplete. Some addresses (0x…dEaD)
 /// own many Safes and can't have signed for any.
@@ -154,36 +87,9 @@ const COW_NETWORKS: &[(u64, &str)] = &[
     (11155111, "sepolia"),
 ];
 
-/// Spaces the requests to one API, across every screen the daemon runs. The Safe API answers 429
-/// ("Too many requests per second") to bursts; CoW allows 10 a second.
-struct Gate {
-    interval: Duration,
-    next: tokio::sync::Mutex<Option<tokio::time::Instant>>,
-}
-
-impl Gate {
-    const fn new(interval: Duration) -> Self {
-        Self { interval, next: tokio::sync::Mutex::const_new(None) }
-    }
-
-    async fn wait(&self) {
-        let mut next = self.next.lock().await;
-        if let Some(at) = *next {
-            tokio::time::sleep_until(at).await;
-        }
-        *next = Some(tokio::time::Instant::now() + self.interval);
-    }
-}
-
-// About two a second get through; at exactly that, some still come back 429.
-static SAFE_GATE: Gate = Gate::new(Duration::from_millis(600));
-static SAFE_GATEWAY_GATE: Gate = Gate::new(Duration::from_millis(200));
 static COW_GATE: Gate = Gate::new(Duration::from_millis(150));
 static UNISWAPX_GATE: Gate = Gate::new(Duration::from_millis(200));
 static ACROSS_GATE: Gate = Gate::new(Duration::from_millis(200));
-
-/// 429s are retried after 1, 2, 4 and 8 seconds.
-const API_RETRIES: u32 = 4;
 
 /// What one chain says about the address, strongest evidence first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +231,44 @@ impl Verdict {
             Self::Traced { .. } => 3,
             Self::Used => 4,
         }
+    }
+}
+
+/// What a screen is doing, for a progress bar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum Progress {
+    /// More tasks to wait for.
+    Planned { tasks: usize },
+    Started { task: String },
+    Finished { task: String },
+}
+
+/// Where a screen reports its progress; the default tells nobody.
+#[derive(Clone, Default)]
+pub struct Reporter(Option<tokio::sync::mpsc::UnboundedSender<Progress>>);
+
+impl Reporter {
+    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<Progress>) -> Self {
+        Self(Some(sender))
+    }
+
+    fn send(&self, progress: Progress) {
+        if let Some(sender) = &self.0 {
+            let _ = sender.send(progress);
+        }
+    }
+
+    fn planned(&self, tasks: usize) {
+        self.send(Progress::Planned { tasks });
+    }
+
+    /// Runs `work` as `task`.
+    async fn step<F: Future>(&self, task: String, work: F) -> F::Output {
+        self.send(Progress::Started { task: task.clone() });
+        let output = work.await;
+        self.send(Progress::Finished { task });
+        output
     }
 }
 
@@ -486,7 +430,7 @@ async fn cow_check(http: &reqwest::Client, account: Address, chain_ids: &[u64]) 
             let url = format!(
                 "https://api.cow.fi/{network}/api/v1/account/{account}/orders?limit={COW_PAGE_SIZE}&offset={offset}"
             );
-            let orders = match api_get::<Vec<CowOrder>>(http, &COW_GATE, "CoW API", &url).await {
+            let orders = match http::get::<Vec<CowOrder>>(http, &COW_GATE, "CoW API", &url).await {
                 Ok(orders) => orders,
                 // An order on another network still settles it.
                 Err(err) => {
@@ -523,7 +467,7 @@ struct UniswapXOrder {
 /// `chainId`, and without it answers for all of them.
 async fn uniswapx_check(http: &reqwest::Client, account: Address) -> Result<RelayerOutcome, String> {
     let url = format!("https://api.uniswap.org/v2/orders?swapper={account}&limit=1");
-    let page: UniswapXOrders = api_get(http, &UNISWAPX_GATE, "UniswapX API", &url).await?;
+    let page: UniswapXOrders = http::get(http, &UNISWAPX_GATE, "UniswapX API", &url).await?;
     Ok(match page.orders.into_iter().next() {
         Some(order) => RelayerOutcome::Signed { chain_id: order.chain_id, reference: order.order_hash },
         None => RelayerOutcome::Clean,
@@ -543,7 +487,7 @@ struct AcrossDeposit {
 /// `app.across.to/api/deposits` proxies it behind Cloudflare, which rate-limits bursts with 1015s.
 async fn across_check(http: &reqwest::Client, account: Address) -> Result<RelayerOutcome, String> {
     let url = format!("https://indexer.api.across.to/deposits?depositor={account}&limit=1");
-    let deposits: Vec<AcrossDeposit> = api_get(http, &ACROSS_GATE, "Across API", &url).await?;
+    let deposits: Vec<AcrossDeposit> = http::get(http, &ACROSS_GATE, "Across API", &url).await?;
     if let Some(d) = deposits.into_iter().next() {
         return Ok(RelayerOutcome::Deposited {
             chain_id: d.origin_chain_id,
@@ -551,7 +495,7 @@ async fn across_check(http: &reqwest::Client, account: Address) -> Result<Relaye
         });
     }
     let url = format!("https://indexer.api.across.to/deposits?recipient={account}&limit=1");
-    let fills: Vec<AcrossDeposit> = api_get(http, &ACROSS_GATE, "Across API", &url).await?;
+    let fills: Vec<AcrossDeposit> = http::get(http, &ACROSS_GATE, "Across API", &url).await?;
     Ok(match fills.into_iter().next() {
         Some(d) => RelayerOutcome::Received { chain_id: d.destination_chain_id, reference: d.fill_tx.unwrap_or_default() },
         None => RelayerOutcome::Clean,
@@ -600,38 +544,8 @@ impl SafeItem {
     }
 }
 
-/// GETs JSON through `gate`; anything but a 200 with the expected body is an error.
-async fn api_get<T: DeserializeOwned>(http: &reqwest::Client, gate: &Gate, api: &str, url: &str) -> Result<T, String> {
-    api_request(gate, api, || http.get(url)).await
-}
-
-async fn api_request<T: DeserializeOwned>(
-    gate: &Gate,
-    api: &str,
-    request: impl Fn() -> reqwest::RequestBuilder,
-) -> Result<T, String> {
-    let error = |e: reqwest::Error| format!("{api}: {}", e.without_url());
-    let mut backoff = Duration::from_secs(1);
-    let mut retries = API_RETRIES;
-    loop {
-        gate.wait().await;
-        let response = request().send().await.map_err(error)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retries > 0 {
-            tracing::debug!(api, ?backoff, "rate limited, retrying");
-            retries -= 1;
-            tokio::time::sleep(backoff).await;
-            backoff *= 2;
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(format!("{api}: HTTP {}", response.status()));
-        }
-        return response.json().await.map_err(error);
-    }
-}
-
 async fn safe_get<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T, String> {
-    api_get(http, &SAFE_GATE, "Safe API", url).await
+    http::get(http, &SAFE_GATE, "Safe API", url).await
 }
 
 /// Follows a page's `next` link, as long as it stays on the Safe API.
@@ -643,7 +557,7 @@ fn next_page(next: Option<String>) -> Option<String> {
 async fn gateway_safes(http: &reqwest::Client, account: Address) -> Result<HashMap<u64, Vec<Address>>, String> {
     let url = format!("{SAFE_GATEWAY}/v2/owners/{account}/safes");
     let request = || http.get(&url).header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT);
-    let safes: HashMap<String, Vec<Address>> = api_request(&SAFE_GATEWAY_GATE, "Safe Client Gateway", request).await?;
+    let safes: HashMap<String, Vec<Address>> = http::request(&SAFE_GATEWAY_GATE, "Safe Client Gateway", request).await?;
     Ok(safes.into_iter().filter_map(|(chain_id, safes)| Some((chain_id.parse().ok()?, safes))).collect())
 }
 
@@ -724,22 +638,50 @@ async fn check(provider: &DynProvider, account: Address, symbol: String, tokens:
     classify(Reads { nonce, code, balance, symbol, permits })
 }
 
-async fn timed<T, E: Display>(method: &str, call: impl IntoFuture<Output = Result<T, E>>) -> Result<T, String> {
+/// RPC reads in flight across every screen. Each takes a connection, and a screen has a few
+/// hundred to make.
+static RPC_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(48);
+
+async fn timed<T, E: std::error::Error + 'static>(
+    method: &str,
+    call: impl IntoFuture<Output = Result<T, E>>,
+) -> Result<T, String> {
+    let _read = RPC_READS.acquire().await;
     match tokio::time::timeout(SCREEN_TIMEOUT, call).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(err)) => Err(format!("{method}: {}", err.to_string().lines().next().unwrap_or_default())),
+        Ok(Err(err)) => Err(format!("{method}: {}", describe(&err))),
         Err(_) => Err(format!("{method}: timed out")),
     }
+}
+
+/// An error's first line and its innermost cause (reqwest's "error sending request" doesn't say
+/// why), without URLs: a configured RPC URL can carry an API key.
+fn describe(err: &(dyn std::error::Error + 'static)) -> String {
+    let top = without_url(err.to_string().lines().next().unwrap_or_default());
+    let mut root = err;
+    while let Some(source) = root.source() {
+        root = source;
+    }
+    let cause = without_url(&root.to_string());
+    if top.contains(&cause) { top } else { format!("{top}: {cause}") }
+}
+
+/// Drops reqwest's ` for url (…)`.
+fn without_url(message: &str) -> String {
+    let Some(start) = message.find(" for url (") else { return message.to_owned() };
+    let end = message[start..].find(')').map_or(message.len(), |end| start + end + 1);
+    format!("{}{}", &message[..start], &message[end..])
 }
 
 /// The token's permit nonce for `owner`, or `None` when the token has no `nonces` to ask.
 async fn permit_nonce(provider: &DynProvider, token: Address, owner: Address) -> Result<Option<U256>, String> {
     let contract = IPermit::new(token, provider);
     let call = contract.nonces(owner);
+    let _read = RPC_READS.acquire().await;
     match tokio::time::timeout(SCREEN_TIMEOUT, call.call()).await {
         Ok(Ok(nonce)) => Ok(Some(nonce)),
         Ok(Err(err)) if no_permit(&err) => Ok(None),
-        Ok(Err(err)) => Err(format!("nonces on {token}: {}", err.to_string().lines().next().unwrap_or_default())),
+        Ok(Err(err)) => Err(format!("nonces on {token}: {}", describe(&err))),
         Err(_) => Err(format!("nonces on {token}: timed out")),
     }
 }
@@ -865,6 +807,16 @@ mod tests {
     fn contract_wins() {
         let results = [chain("Ethereum", signed()), chain("Gnosis", Outcome::Contract)];
         assert_eq!(verdict(&results, &[]), Verdict::Contract);
+    }
+
+    #[test]
+    fn errors_drop_urls() {
+        assert_eq!(
+            without_url("error sending request for url (https://lb.drpc.live/ethereum/SECRET)"),
+            "error sending request"
+        );
+        assert_eq!(without_url("HTTP error 403 with body: <!DOCTYPE html>"), "HTTP error 403 with body: <!DOCTYPE html>");
+        assert_eq!(without_url("x for url (https://a.b/c) after"), "x after");
     }
 
     #[test]

@@ -99,6 +99,9 @@ pub struct AccountView {
     pub index: Option<usize>,
     pub unlocked: bool,
     pub selected: bool,
+    /// A Safe's threshold, `2 of 3`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,6 +147,7 @@ impl Keyring {
                     index: None,
                     unlocked: k.address.is_some_and(|a| self.unlocked.contains_key(&a)),
                     selected: k.address.is_some() && k.address == selected,
+                    threshold: None,
                 }),
                 Unit::Frame(s) => {
                     for (index, address) in s.addresses.iter().enumerate() {
@@ -154,6 +158,7 @@ impl Keyring {
                             index: (s.kind == SignerKind::Seed).then_some(index),
                             unlocked: self.unlocked.contains_key(address),
                             selected: Some(*address) == selected,
+                            threshold: None,
                         });
                     }
                 }
@@ -164,6 +169,7 @@ impl Keyring {
                     index: None,
                     unlocked: false,
                     selected: Some(a.address) == selected,
+                    threshold: None,
                 }),
             }
         }

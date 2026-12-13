@@ -20,7 +20,7 @@ use crate::{
     verified::VerifiedContract,
     privacypools::{self, PoolCall},
     rpc::RpcError,
-    safe::{self, SafeTx},
+    safe::{self, SafeExec},
     signer::WalletSigner,
 };
 
@@ -58,10 +58,13 @@ pub struct PreparedTx {
     pub decoded: Option<DecodedCall>,
     pub token: Option<TokenAmount>,
     /// What an `execTransaction` call makes the Safe do.
-    pub safe: Option<SafeTx>,
+    pub safe: Option<SafeExec>,
     /// What a Privacy Pools router call deposits or withdraws.
     pub pool: Option<PoolCall>,
     pub balance: Option<U256>,
+    /// Rows saying what the transaction is for, shown before the rest (the Safe a deployment
+    /// creates).
+    pub context: Vec<(String, String)>,
 }
 
 impl PreparedTx {
@@ -117,7 +120,8 @@ impl PreparedTx {
 
     pub fn details(&self) -> Vec<(String, String)> {
         let r = &self.request;
-        let mut rows = vec![("from".to_owned(), self.from().to_string())];
+        let mut rows = self.context.clone();
+        rows.push(("from".to_owned(), self.from().to_string()));
         match r.to {
             Some(TxKind::Call(to)) => rows.push(("to".into(), to.to_string())),
             _ => rows.push(("to".into(), "(contract deployment)".into())),
@@ -315,6 +319,7 @@ pub async fn prepare(
         safe,
         pool,
         balance,
+        context: vec![],
     })
 }
 
@@ -366,7 +371,7 @@ pub async fn token_amount(provider: &DynProvider, token: Address, call: &Decoded
     Some(TokenAmount { symbol, decimals, amount })
 }
 
-async fn describe_failure(sigs: &SignatureDb, contract: Option<&VerifiedContract>, err: &TransportError) -> String {
+pub async fn describe_failure(sigs: &SignatureDb, contract: Option<&VerifiedContract>, err: &TransportError) -> String {
     if let Some(payload) = err.as_error_resp()
         && let Some(data) = payload.as_revert_data()
     {

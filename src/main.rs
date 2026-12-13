@@ -7,6 +7,7 @@ mod control;
 mod daemon;
 mod decode;
 mod ens;
+mod http;
 mod keyring;
 mod keystore;
 mod ledger;
@@ -19,6 +20,7 @@ mod server;
 mod signer;
 mod state;
 mod subscriptions;
+mod tokenlist;
 mod tx;
 mod verified;
 
@@ -61,7 +63,7 @@ enum Command {
     Daemon,
     /// Show daemon status.
     Status,
-    /// List accounts from Foundry and Frame keystores and added Ledger accounts.
+    /// List accounts from Foundry and Frame keystores, added Ledger accounts, and Safes.
     Accounts {
         /// Show every address of Frame seed signers when printing without a pager, not just the
         /// first 10 (the pager always shows them).
@@ -128,6 +130,11 @@ enum Command {
         #[arg(long)]
         chain: Option<u64>,
     },
+    /// Create, add and deploy Safes. Select one like any account for dapps to use.
+    Safe {
+        #[command(subcommand)]
+        command: safe::cli::SafeCommand,
+    },
     /// Work the approval queue. Without a command, alias to `queue list`.
     Queue {
         #[command(subcommand)]
@@ -153,11 +160,18 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Daemon => {
+            // macOS starts processes with 256 open files; screening opens a connection per read
+            // on every chain.
+            if let Err(err) = rlimit::increase_nofile_limit(u64::MAX) {
+                tracing::warn!(%err, "couldn't raise the open files limit");
+            }
             let config = Config::load(&paths)?;
             let d = daemon::Daemon::new(config, paths)?;
             let accounts = d.account_views();
             tracing::info!("{} accounts found", accounts.len());
             tokio::spawn(assets::track(d.clone()));
+            tokio::spawn(tokenlist::track(d.clone()));
+            tokio::spawn(safe::sync::track(d.clone()));
             tokio::select! {
                 res = server::serve(d.clone()) => res?,
                 res = control::serve(d.clone()) => res?,
@@ -180,6 +194,7 @@ async fn main() -> Result<()> {
         Command::Queue { command } => {
             cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false })).await
         }
+        Command::Safe { command } => safe::cli::run(&paths, command).await,
         Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,
         Command::Tokens { command } => cli::tokens(&paths, command).await,
         Command::Assets { account, json } => cli::assets(&paths, account.as_deref(), json).await,

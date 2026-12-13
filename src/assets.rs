@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use alloy::{
-    primitives::{Address, U256, utils::format_units},
-    providers::{DynProvider, Provider},
+    primitives::{Address, U256, address, utils::format_units},
+    providers::{DynProvider, MulticallItem, Provider},
     sol,
 };
 use futures::future::join_all;
@@ -26,6 +26,13 @@ sol! {
 /// Frame's `NATIVE_CURRENCY` address.
 const NATIVE_CURRENCY: Address = Address::ZERO;
 const BALANCE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Listed tokens read per Multicall3 call.
+const LIST_BATCH: usize = 100;
+/// ERC-20 faces of native currencies, whose balance is already the native one.
+const NATIVE_TOKENS: [(u64, Address); 2] = [
+    (137, address!("0x0000000000000000000000000000000000001010")),
+    (42220, address!("0x471EcE3750Da237f93B8E339c536989b8978a438")),
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,13 +58,50 @@ pub fn display(balance: U256, decimals: u8) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s }
 }
 
-/// Balances of `account` on every configured chain, as Frame's `{ nativeCurrency, erc20 }`.
-/// Chains that don't answer in time are left out.
+fn erc20(chain_id: u64, address: Address, token: &Token, balance: U256) -> Value {
+    json!({
+        "address": address,
+        "chainId": chain_id,
+        "name": token.name,
+        "symbol": token.symbol,
+        "decimals": token.decimals,
+        "logoURI": token.logo_uri,
+        "balance": format!("{balance:#x}"),
+        "displayBalance": display(balance, token.decimals),
+        "tokenInfo": { "lastKnownPrice": { "usd": { "price": 0 } } },
+    })
+}
+
+/// The listed tokens `account` holds, read in Multicall3 batches; a batch that fails is left out.
+async fn held(provider: &DynProvider, chain_id: u64, account: Address, listed: Vec<(Address, Token)>) -> Vec<Value> {
+    let batches = listed.chunks(LIST_BATCH).map(|batch| async move {
+        let calls = batch.iter().map(|(address, _)| IERC20::new(*address, provider).balanceOf(account).into_call(true));
+        let multicall = provider.multicall().dynamic::<IERC20::balanceOfCall>().extend_calls(calls);
+        let balances = tokio::time::timeout(BALANCE_TIMEOUT, multicall.aggregate3()).await.ok()?.ok()?;
+        let held = batch.iter().zip(balances).filter_map(|((address, token), balance)| {
+            let balance = balance.ok().filter(|b| !b.is_zero())?;
+            Some(erc20(chain_id, *address, token, balance))
+        });
+        Some(held.collect::<Vec<_>>())
+    });
+    join_all(batches).await.into_iter().flatten().flatten().collect()
+}
+
+/// Balances of `account` on every configured chain, as Frame's `{ nativeCurrency, erc20 }`:
+/// tracked tokens, and listed ones it holds. Chains that don't answer in time are left out.
 pub async fn fetch(d: &Daemon, account: Address) -> Value {
     let tokens = d.state.lock().unwrap().tokens.clone();
+    let list = d.token_list.lock().unwrap().clone();
     let chains = d.chains();
     let per_chain = chains.into_iter().map(|(chain_id, chain)| {
         let tokens = tokens.get(&chain_id).cloned().unwrap_or_default();
+        let listed: Vec<(Address, Token)> = list
+            .get(&chain_id)
+            .into_iter()
+            .flatten()
+            .filter(|(address, _)| !tokens.contains_key(*address) && !NATIVE_TOKENS.contains(&(chain_id, **address)))
+            .map(|(address, token)| (*address, token.clone()))
+            .collect();
         async move {
             let Ok(provider) = d.provider(chain_id) else { return (None, vec![]) };
             let native = match NO_NATIVE_BALANCE.contains(&chain_id) {
@@ -80,27 +124,17 @@ pub async fn fetch(d: &Daemon, account: Address) -> Value {
                 })),
                 _ => None,
             };
-            let erc20 = join_all(tokens.into_iter().map(|(address, token)| {
+            let tracked = join_all(tokens.into_iter().map(|(address, token)| {
                 let provider = provider.clone();
                 async move {
                     let token_contract = IERC20::new(address, &provider);
                     let call = token_contract.balanceOf(account);
                     let balance = tokio::time::timeout(BALANCE_TIMEOUT, call.call()).await.ok()?.ok()?;
-                    Some(json!({
-                        "address": address,
-                        "chainId": chain_id,
-                        "name": token.name,
-                        "symbol": token.symbol,
-                        "decimals": token.decimals,
-                        "logoURI": token.logo_uri,
-                        "balance": format!("{balance:#x}"),
-                        "displayBalance": display(balance, token.decimals),
-                        "tokenInfo": { "lastKnownPrice": { "usd": { "price": 0 } } },
-                    }))
+                    Some(erc20(chain_id, address, &token, balance))
                 }
-            }))
-            .await;
-            (native, erc20.into_iter().flatten().collect::<Vec<_>>())
+            }));
+            let (tracked, held) = futures::join!(tracked, held(&provider, chain_id, account, listed));
+            (native, tracked.into_iter().flatten().chain(held).collect::<Vec<_>>())
         }
     });
     let results = join_all(per_chain).await;

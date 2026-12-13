@@ -4,11 +4,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{assets::Token, config::ChainConfig, ledger::LedgerAccount};
+use crate::{
+    assets::Token,
+    config::ChainConfig,
+    ledger::LedgerAccount,
+    safe::{account::SafeAccount, multisig::PendingSafeTx},
+};
 
 /// Everything the daemon remembers between runs. Holds no secrets.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -28,6 +33,11 @@ pub struct State {
     pub custom_chains: BTreeMap<u64, ChainConfig>,
     /// Tracked ERC-20 tokens: chain -> token address -> metadata.
     pub tokens: BTreeMap<u64, BTreeMap<Address, Token>>,
+    /// Safes created or imported, by address.
+    pub safes: BTreeMap<Address, SafeAccount>,
+    /// Signatures for Safe transactions the Transaction Service doesn't hold (the Safe isn't
+    /// deployed, or the chain has no service), by Safe transaction hash. Signatures aren't secret.
+    pub safe_txs: BTreeMap<B256, PendingSafeTx>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -13,6 +13,8 @@ pub struct Paths {
     pub config: PathBuf,
     pub state: PathBuf,
     pub socket: PathBuf,
+    /// The last token list fetched from `token_list_url`.
+    pub token_list: PathBuf,
 }
 
 impl Paths {
@@ -26,6 +28,7 @@ impl Paths {
             config: home.join("config.toml"),
             state: home.join("state.json"),
             socket: home.join("rahakott.sock"),
+            token_list: home.join("tokenlist.json"),
         })
     }
 }
@@ -197,6 +200,9 @@ pub struct Config {
     pub poll_interval_ms: u64,
     /// How often balances are re-read for `assetsChanged` while dapps are connected.
     pub assets_interval_secs: u64,
+    /// Token list (tokenlists.org format) whose tokens show up in balances once held, without
+    /// tracking them. Fetched weekly and cached; empty turns it off.
+    pub token_list_url: String,
     /// Chain whose Universal Resolver is used for ENS (its RPC must be configured).
     pub ens_chain: u64,
     /// Trusted ERC-7821 executors. Accounts delegated (EIP-7702) to one execute `wallet_sendCalls`
@@ -207,7 +213,7 @@ pub struct Config {
     /// Foundry's signature cache, shared with `cast`.
     pub signature_cache: Option<PathBuf>,
     /// Disables network lookups for decoding (signature database, Sourcify, Etherscan); only the
-    /// local signature cache is used.
+    /// local signature cache is used. The token list isn't refreshed either.
     pub offline: bool,
     /// Look up verified ABIs on Sourcify (free, no key). Etherscan is only asked when Sourcify
     /// doesn't have the contract.
@@ -219,6 +225,13 @@ pub struct Config {
     pub etherscan_cache: Option<PathBuf>,
     /// Explorer API URL used for every chain instead of Etherscan's (self-hosted or Blockscout-compatible explorers).
     pub etherscan_api_url: Option<String>,
+    /// Use Safe's Transaction Service and relay. Off when `offline` is set.
+    pub safe_services: bool,
+    /// Safe API key (developer.safe.global); falls back to `SAFE_API_KEY`. Keyless requests are
+    /// rate-limited harder.
+    pub safe_api_key: Option<String>,
+    /// How often the Safes' queues are checked for transactions to sign or execute.
+    pub safe_poll_secs: u64,
     /// `[chains.<id>]` entries, applied over the built-in chains.
     #[serde(rename = "chains")]
     pub chain_overrides: BTreeMap<String, ChainOverride>,
@@ -235,6 +248,7 @@ impl Default for Config {
             request_timeout_secs: 600,
             poll_interval_ms: 2000,
             assets_interval_secs: 30,
+            token_list_url: "https://tokens.uniswap.org".into(),
             ens_chain: 1,
             batch_executors: vec![],
             foundry_keystores: vec!["~/.foundry/keystores".into()],
@@ -246,6 +260,9 @@ impl Default for Config {
             etherscan_api_key: None,
             etherscan_cache: Some("~/.foundry/cache/etherscan".into()),
             etherscan_api_url: None,
+            safe_services: true,
+            safe_api_key: None,
+            safe_poll_secs: 60,
             chain_overrides: BTreeMap::new(),
             chains: builtin_chains(),
         }
@@ -298,6 +315,10 @@ impl Config {
             .clone()
             .or_else(|| std::env::var("ETHERSCAN_API_KEY").ok())
             .filter(|key| !key.is_empty())
+    }
+
+    pub fn safe_api_key(&self) -> Option<String> {
+        self.safe_api_key.clone().or_else(|| std::env::var("SAFE_API_KEY").ok()).filter(|key| !key.is_empty())
     }
 
     pub fn etherscan_cache(&self) -> Option<PathBuf> {

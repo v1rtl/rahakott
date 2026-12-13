@@ -12,13 +12,14 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, U256};
 
 use crate::{
     assets,
     daemon::{ApproveParams, ControlError, Daemon},
     ledger::LedgerAccount,
     rpc::CLIENT_VERSION,
+    safe::deploy::SafeConfig,
     screen,
 };
 
@@ -255,7 +256,21 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let account = d.ledger_remove(&target)?;
             Ok(json!({ "address": account.address, "path": account.path, "label": account.label() }))
         }
-        "tokens_list" => Ok(json!(d.state.lock().unwrap().tokens)),
+        "tokens_list" => {
+            let tokens = d.state.lock().unwrap().tokens.clone();
+            let list: Vec<Value> = tokens
+                .into_iter()
+                .flat_map(|(chain_id, list)| {
+                    let chain = d.chain_label(chain_id);
+                    list.into_iter().map(move |(address, token)| {
+                        let mut entry = json!({ "chainId": chain_id, "chain": chain, "address": address });
+                        entry.as_object_mut().unwrap().extend(json!(token).as_object().cloned().unwrap_or_default());
+                        entry
+                    })
+                })
+                .collect();
+            Ok(json!(list))
+        }
         "tokens_add" => {
             let TokenRef { chain_id, address } = param(p)?;
             Ok(json!(d.track_token(chain_id, address).await?))
@@ -278,6 +293,11 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
                 None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
             };
             let mut assets = assets::fetch(d, account).await;
+            for kind in ["nativeCurrency", "erc20"] {
+                for a in assets[kind].as_array_mut().into_iter().flatten() {
+                    a["chain"] = json!(d.chain_label(a["chainId"].as_u64().unwrap_or_default()));
+                }
+            }
             assets["account"] = json!(account);
             Ok(assets)
         }
@@ -292,6 +312,97 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
                 None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
             };
             Ok(json!(screen::screen(d, account).await))
+        }
+        "safe_list" => {
+            let safes: Vec<Value> = d
+                .safes()
+                .into_iter()
+                .map(|(address, safe)| {
+                    let mut v = json!(safe);
+                    v["address"] = json!(address);
+                    v["label"] = json!(safe.label(address));
+                    v["selected"] = json!(d.selected() == Some(address));
+                    v
+                })
+                .collect();
+            Ok(json!(safes))
+        }
+        "safe_chains" => Ok(json!(
+            d.chains()
+                .into_iter()
+                .map(|(id, c)| json!({ "chainId": id, "chain": c.name, "service": d.safe_chains().contains(&id) }))
+                .collect::<Vec<_>>()
+        )),
+        "safe_add" => {
+            #[derive(Deserialize)]
+            struct Add {
+                address: String,
+                name: Option<String>,
+                #[serde(default)]
+                chains: Vec<String>,
+            }
+            let Add { address, name, chains } = param(p)?;
+            let address = d.ens.address(d, &address).await?;
+            let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
+            d.safe_add(address, name, chains).await
+        }
+        "safe_remove" => {
+            let Target { target } = param(p)?;
+            d.safe_remove(&target)
+        }
+        "safe_show" => {
+            let Target { target } = param(p)?;
+            d.safe_show(&target).await
+        }
+        "safe_plan" | "safe_create" => {
+            #[derive(Deserialize)]
+            struct Create {
+                config: SafeConfig,
+                chains: Vec<String>,
+                name: Option<String>,
+            }
+            let Create { config, chains, name } = param(p)?;
+            let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
+            if req.method == "safe_plan" {
+                return d.safe_plan(&config, &chains).await;
+            }
+            d.safe_create(config, chains, name).await
+        }
+        "safe_deploy" => {
+            #[derive(Deserialize)]
+            struct Deploy {
+                target: String,
+                chain: String,
+                from: Option<Address>,
+                #[serde(default)]
+                relay: bool,
+            }
+            let Deploy { target, chain, from, relay } = param(p)?;
+            let chain_id = d.resolve_chain(&chain)?;
+            d.safe_deploy(&target, chain_id, from, relay).await
+        }
+        "safe_send" => {
+            #[derive(Deserialize)]
+            struct Send {
+                target: String,
+                chain: String,
+                /// Without `to`, a rejection: an empty call from the Safe to itself at `nonce`.
+                to: Option<String>,
+                #[serde(default)]
+                value: U256,
+                #[serde(default)]
+                data: Bytes,
+                nonce: Option<U256>,
+            }
+            let Send { target, chain, to, value, data, nonce } = param(p)?;
+            let chain_id = d.resolve_chain(&chain)?;
+            let (safe, _) = d.resolve_safe(&target)?;
+            let (call, method) = match to {
+                Some(to) => ((d.ens.address(d, &to).await?, value, data, crate::safe::tx::CALL), "safe_send"),
+                None if nonce.is_some() => ((safe, U256::ZERO, Bytes::new(), crate::safe::tx::CALL), "safe_reject"),
+                None => return Err(ControlError::new("a rejection needs the nonce it replaces")),
+            };
+            d.safe_propose(&target, chain_id, call, nonce, method).await
         }
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {
