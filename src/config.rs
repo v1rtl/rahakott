@@ -222,6 +222,12 @@ impl Config {
         self.chains.iter().map(|(id, chain)| (*id, chain))
     }
 
+    /// Whether the chain is still on its built-in public RPC.
+    pub fn uses_public_rpc(&self, id: u64) -> bool {
+        let builtin = BUILTIN_CHAINS.iter().find(|(known, ..)| *known == id).map(|&(_, _, _, rpc, _)| rpc);
+        builtin.is_some_and(|rpc| self.chains.get(&id).is_some_and(|c| c.rpc == rpc))
+    }
+
     pub fn foundry_dirs(&self) -> Vec<PathBuf> {
         self.foundry_keystores.iter().map(|dir| expand_tilde(dir)).collect()
     }

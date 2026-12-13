@@ -14,6 +14,7 @@ mod privacypools;
 mod queue;
 mod rpc;
 mod safe;
+mod screen;
 mod server;
 mod signer;
 mod state;
@@ -106,6 +107,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check whether an account (an address or ENS name, default the selected one) was ever used
+    /// on-chain. Exits 0 fresh, 2 used or traced, 3 inconclusive, 4 not an EOA.
+    Screen {
+        account: Option<String>,
+        /// Screen every keystore account, one at a time.
+        #[arg(long, conflicts_with = "account")]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Resolve an ENS name to its address, or an address to its primary name.
     Resolve {
         input: String,
@@ -168,5 +179,12 @@ async fn main() -> Result<()> {
         Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,
         Command::Tokens { command } => cli::tokens(&paths, command).await,
         Command::Assets { account, json } => cli::assets(&paths, account.as_deref(), json).await,
+        Command::Screen { account, all, json } => {
+            let code = cli::screen(&paths, account.as_deref(), all, json).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
     }
 }

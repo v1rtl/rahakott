@@ -19,6 +19,7 @@ use crate::{
     daemon::{ApproveParams, ControlError, Daemon},
     ledger::LedgerAccount,
     rpc::CLIENT_VERSION,
+    screen,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,11 +144,22 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             "selected": d.selected(),
         })),
         "accounts" => {
+            #[derive(Deserialize)]
+            struct Accounts {
+                /// Look up primary names; `screen --all` skips this so the addresses don't reach
+                /// the ENS chain's RPC in one burst.
+                #[serde(default = "yes")]
+                names: bool,
+            }
+            fn yes() -> bool {
+                true
+            }
+            let Accounts { names } = if p.is_null() { Accounts { names: true } } else { param(p)? };
             let views = d.account_views();
             let names = futures::future::join_all(views.iter().map(|v| async move {
                 match v.address {
-                    Some(address) => d.ens.name(d, address, 1).await,
-                    None => None,
+                    Some(address) if names => d.ens.name(d, address, 1).await,
+                    _ => None,
                 }
             }))
             .await;
@@ -268,6 +280,18 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let mut assets = assets::fetch(d, account).await;
             assets["account"] = json!(account);
             Ok(assets)
+        }
+        "screen" => {
+            #[derive(Deserialize)]
+            struct Account {
+                account: Option<String>,
+            }
+            let Account { account } = param(p)?;
+            let account = match account {
+                Some(input) => d.ens.address(d, &input).await?,
+                None => d.selected().ok_or_else(|| ControlError::new("no account selected"))?,
+            };
+            Ok(json!(screen::screen(d, account).await))
         }
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {

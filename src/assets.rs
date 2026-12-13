@@ -46,7 +46,7 @@ pub async fn metadata(provider: &DynProvider, address: Address) -> Option<Token>
     Some(Token { name, symbol, decimals, logo_uri: String::new() })
 }
 
-fn display(balance: U256, decimals: u8) -> String {
+pub fn display(balance: U256, decimals: u8) -> String {
     let s = format_units(balance, decimals).unwrap_or_else(|_| balance.to_string());
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s }
 }
