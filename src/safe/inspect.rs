@@ -15,7 +15,6 @@ use super::{
 };
 use crate::{
     daemon::Daemon,
-    decode::contract_label,
     tx::{CallView, eth, inspect_call},
 };
 
@@ -236,7 +235,7 @@ impl SafeExec {
                 if !call.value.is_zero() {
                     summary.push_str(&format!(" with {} {symbol}", eth(call.value)));
                 }
-                if let Some(token) = &call.view.token {
+                if let Some(token) = call.view.token() {
                     summary.push_str(&format!(" · {} {}", token.amount, token.symbol));
                 }
                 if let Some(call) = call.view.summary(symbol) {
@@ -313,16 +312,7 @@ fn call_rows(rows: &mut Vec<(String, String)>, label: String, call: &SafeCall, s
     if !call.value.is_zero() {
         rows.push(("  value".into(), format!("{} {symbol}", eth(call.value))));
     }
-    if call.data.is_empty() {
-        return;
-    }
-    rows.push(("  contract".into(), contract_label(call.view.decoded.as_ref())));
-    if call.view.decoded.is_none() {
-        rows.push(("  data".into(), format!("{} bytes, unknown selector {}", call.data.len(), Bytes::copy_from_slice(&call.data[..call.data.len().min(4)]))));
-    }
-    // Nested under the call; warnings stay flush so they stand out.
-    let nest = |label: String| if label.starts_with('⚠') { label } else { format!("  {label}") };
-    rows.extend(call.view.rows(symbol).into_iter().map(|(label, value)| (nest(label), value)));
+    rows.extend(call.view.nested_rows(&call.data, symbol));
 }
 
 #[cfg(test)]
