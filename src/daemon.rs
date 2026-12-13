@@ -22,7 +22,7 @@ use crate::{
     verified::{Etherscan, Sourcify, Verified},
     keyring::{AccountView, Keyring, Unit},
     queue::{NewItem, Payload, Queue, Waiter},
-    rpc::RpcError,
+    rpc::{self, RpcError},
     state::{OriginState, State},
     tx::{self, FeeOverrides, eth},
 };
@@ -334,6 +334,48 @@ impl Daemon {
         Ok(address)
     }
 
+    /// Connects an origin to the selected account without a dapp asking first. Tools that send
+    /// no `Origin` header share the origin `Unknown`.
+    pub fn connect(&self, origin: &str) -> Result<(String, Address), ControlError> {
+        let origin = rpc::parse_origin(Some(origin));
+        if rpc::invalid_origin(&origin) {
+            return Err(ControlError::new(format!("{origin} isn't a valid origin")));
+        }
+        let account = self.selected().ok_or_else(|| ControlError::new("no account selected"))?;
+        self.grant(account, &origin);
+        Ok((origin, account))
+    }
+
+    /// Switches an origin's chain, given by ID or name, without a dapp asking first.
+    pub fn switch_chain(&self, origin: &str, chain: &str) -> Result<(String, u64), ControlError> {
+        let origin = rpc::parse_origin(Some(origin));
+        if rpc::invalid_origin(&origin) {
+            return Err(ControlError::new(format!("{origin} isn't a valid origin")));
+        }
+        let chain_id = match chain.parse::<u64>() {
+            Ok(id) if self.chain(id).is_some() => id,
+            Ok(id) => return Err(RpcError::unknown_chain(id).into()),
+            Err(_) => self
+                .chains()
+                .into_iter()
+                .find(|(_, c)| chain_key(&c.name) == chain_key(chain))
+                .map(|(id, _)| id)
+                .ok_or_else(|| ControlError::new(format!("no chain is named {chain}")))?,
+        };
+        self.set_origin_chain(&origin, chain_id);
+        Ok((origin, chain_id))
+    }
+
+    fn grant(&self, account: Address, origin: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        self.state.lock().unwrap().permissions.entry(account).or_default().insert(origin.to_owned(), now);
+        self.save_state();
+        self.emit(WalletEvent::AccountsChanged);
+    }
+
     /// The signing key for an account: the unlocked one, or a one-off decrypt with `password`.
     async fn signer(&self, address: Address, password: Option<String>) -> Result<PrivateKeySigner, ControlError> {
         if let Some(signer) = self.keyring.lock().unwrap().signer(address) {
@@ -456,13 +498,7 @@ impl Daemon {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));
                 }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64;
-                self.state.lock().unwrap().permissions.entry(address).or_default().insert(origin.clone(), now);
-                self.save_state();
-                self.emit(WalletEvent::AccountsChanged);
+                self.grant(address, &origin);
                 Ok((json!(true), json!({ "granted": origin, "account": address })))
             }
             Payload::AddChain { origin, chain_id, chain } => {
@@ -642,6 +678,11 @@ async fn decrypt(unit: Unit, password: String) -> Result<Vec<PrivateKeySigner>, 
         .await
         .map_err(|e| ControlError::new(e.to_string()))?
         .map_err(Into::into)
+}
+
+/// A chain name as typed on the command line: `Base Sepolia`, `base-sepolia` and `base_sepolia` match.
+fn chain_key(name: &str) -> String {
+    name.to_lowercase().replace(['-', '_'], " ")
 }
 
 fn unsimulated(reason: &str) -> String {

@@ -169,6 +169,30 @@ pub async fn select(paths: &Paths, target: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn connect(paths: &Paths, origin: &str) -> Result<()> {
+    let granted = client(paths).await?.call("connect", json!({ "origin": origin })).await.map_err(control)?;
+    println!(
+        "connected {} to {}",
+        granted["origin"].as_str().unwrap_or_default(),
+        granted["account"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+pub async fn chain(paths: &Paths, origin: &str, chain: &str) -> Result<()> {
+    let switched = client(paths)
+        .await?
+        .call("chain", json!({ "origin": origin, "chain": chain }))
+        .await
+        .map_err(control)?;
+    println!(
+        "switched {} to {}",
+        switched["origin"].as_str().unwrap_or_default(),
+        switched["chain"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
 pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
     let mut c = client(paths).await?;
     match cmd {

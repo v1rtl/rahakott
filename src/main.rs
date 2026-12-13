@@ -68,6 +68,10 @@ enum Command {
     Lock { target: Option<String> },
     /// Select the account dapps see.
     Select { target: String },
+    /// Connect an origin to the selected account. Tools that send no Origin header are `Unknown`.
+    Connect { origin: String },
+    /// Switch the chain an origin is on, by ID or name. Tools that send no Origin header are `Unknown`.
+    Chain { origin: String, chain: String },
     /// Manage tracked ERC-20 tokens.
     Tokens {
         #[command(subcommand)]
@@ -86,7 +90,7 @@ enum Command {
         #[arg(long)]
         chain: Option<u64>,
     },
-    /// Work the approval queue. Without a command, the same as `queue list`.
+    /// Work the approval queue. Without a command, alias to `queue list`.
     Queue {
         #[command(subcommand)]
         command: Option<cli::QueueCommand>,
@@ -129,6 +133,8 @@ async fn main() -> Result<()> {
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
+        Command::Connect { origin } => cli::connect(&paths, &origin).await,
+        Command::Chain { origin, chain } => cli::chain(&paths, &origin, &chain).await,
         Command::Queue { command } => {
             cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false })).await
         }
