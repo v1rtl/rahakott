@@ -148,14 +148,17 @@ pub struct MultisigTx {
     pub base_gas: U256,
     #[serde(deserialize_with = "uint")]
     pub gas_price: U256,
+    // The service stores the zero address as null.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub gas_token: Address,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub refund_receiver: Address,
     #[serde(deserialize_with = "uint")]
     pub nonce: U256,
     pub safe_tx_hash: B256,
     #[serde(default)]
     pub proposer: Option<Address>,
-    #[serde(default, deserialize_with = "null_as_empty")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub confirmations: Vec<Confirmation>,
     #[serde(default)]
     pub is_executed: bool,
@@ -498,8 +501,8 @@ fn uint<'de, D: Deserializer<'de>>(de: D) -> Result<U256, D::Error> {
     }
 }
 
-fn null_as_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Vec<T>, D::Error> {
-    Ok(Option::<Vec<T>>::deserialize(de)?.unwrap_or_default())
+fn null_as_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(de: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -529,5 +532,26 @@ mod tests {
         assert_eq!(tx.value, U256::from(10u64.pow(18)));
         assert_eq!(tx.nonce, U256::from(116));
         assert!(tx.confirmations.is_empty() && tx.data.is_none());
+    }
+
+    #[test]
+    fn reads_a_null_gas_token_and_refund_receiver() {
+        let tx: MultisigTx = serde_json::from_value(json!({
+            "safe": "0x5C564c32cF416845b3Bd2F432ebb9F91D9a145d3",
+            "to": "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+            "value": "0",
+            "data": "0x",
+            "operation": 1,
+            "gasToken": null,
+            "safeTxGas": "0",
+            "baseGas": "0",
+            "gasPrice": "0",
+            "refundReceiver": null,
+            "nonce": "0",
+            "safeTxHash": "0xd63b6e7249bb9e97c037d62c3304b3dbbd8d05c630c0d51779d3ffcab7fc448c",
+            "confirmations": [],
+        }))
+        .unwrap();
+        assert_eq!((tx.gas_token, tx.refund_receiver), (Address::ZERO, Address::ZERO));
     }
 }
