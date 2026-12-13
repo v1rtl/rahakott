@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Read};
 use alloy::primitives::{U256, utils::parse_units};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use comfy_table::{Attribute, Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
+use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentLineStyle, LineStyle, Table, TableStyle};
 use console::{Style, style};
 use serde_json::{Value, json};
 
@@ -832,9 +832,17 @@ pub async fn tokens(paths: &Paths, cmd: TokensCommand) -> Result<()> {
                 return Ok(());
             }
             let mut table = table(&["Chain", "Symbol", "Name", "Decimals", "Address"]);
+            let mut last_chain = None;
             for t in &tokens {
                 let text = |key: &str| t[key].as_str().unwrap_or_default().to_owned();
-                table.add_row([text("chain"), text("symbol"), text("name"), t["decimals"].to_string(), text("address")]);
+                let chain_id = t["chainId"].as_u64();
+                table.add_row([
+                    chain_cell(text("chain"), last_chain.replace(chain_id) == Some(chain_id)),
+                    Cell::new(text("symbol")).add_attribute(Attribute::Bold),
+                    Cell::new(text("name")),
+                    Cell::new(t["decimals"].to_string()).add_attribute(Attribute::Dim),
+                    Cell::new(text("address")).fg(Color::Cyan),
+                ]);
             }
             table.column_mut(3).expect("decimals column").set_cell_alignment(CellAlignment::Right);
             println!("{table}");
@@ -877,9 +885,15 @@ pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Resu
     let frac_w = rows.iter().map(|(_, [_, balance, ..])| frac(balance)).max().unwrap_or_default();
     let with_tokens = rows.iter().any(|(_, [.., token])| !token.is_empty());
     let mut table = table(&["Chain", "Balance", "Symbol", "Token"][..if with_tokens { 4 } else { 3 }]);
-    for (_, [chain, balance, symbol, token]) in rows {
+    let mut last_chain = None;
+    for (chain_id, [chain, balance, symbol, token]) in rows {
         let balance = format!("{balance}{}", " ".repeat(frac_w - frac(&balance)));
-        let row = [chain, balance, symbol, token];
+        let row = [
+            chain_cell(chain, last_chain.replace(chain_id) == Some(chain_id)),
+            Cell::new(balance),
+            Cell::new(symbol).add_attribute(Attribute::Bold),
+            Cell::new(token).fg(Color::Cyan),
+        ];
         table.add_row(row.into_iter().take(if with_tokens { 4 } else { 3 }));
     }
     table.column_mut(1).expect("balance column").set_cell_alignment(CellAlignment::Right);
@@ -887,11 +901,25 @@ pub async fn assets(paths: &Paths, account: Option<&str>, as_json: bool) -> Resu
     Ok(())
 }
 
+/// Rounded, thin lines throughout; the presets separate the header with `═`.
+const TABLE_STYLE: TableStyle = TableStyle::new()
+    .top_border(LineStyle::new('╭', '─', '┬', '╮'))
+    .header_lines(ContentLineStyle::new('│', '│', '│'))
+    .header_separator(LineStyle::new('├', '─', '┼', '┤'))
+    .content_lines(ContentLineStyle::new('│', '│', '│'))
+    .bottom_border(LineStyle::new('╰', '─', '┴', '╯'));
+
 fn table(header: &[&str]) -> Table {
     let mut table = Table::new();
-    table.load_style(UTF8_FULL_CONDENSED.with_rounded_corners());
+    table.load_style(TABLE_STYLE);
     table.set_header(header.iter().map(|h| Cell::new(h).add_attribute(Attribute::Bold)));
     table
+}
+
+/// A chain's name, dimmed on the rows after its first so each chain's rows read as a group.
+fn chain_cell(chain: String, repeated: bool) -> Cell {
+    let cell = Cell::new(chain);
+    if repeated { cell.add_attribute(Attribute::Dim) } else { cell }
 }
 
 /// Screens one account, or every keystore account one after another, and returns the exit code of
