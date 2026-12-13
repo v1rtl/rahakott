@@ -70,6 +70,15 @@ enum Command {
     },
     /// Unlock a keystore and select it: an address, a Foundry keystore name, or a Frame signer id prefix.
     Unlock { target: String },
+    /// Print private keys: an address's, every key in a keystore, or a Frame seed's seed and xprv.
+    Export { target: String },
+    /// Delete a keystore file (Foundry keystore or Frame signer), or forget a Ledger account.
+    Remove {
+        target: String,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Add or remove Ledger accounts.
     Ledger {
         #[command(subcommand)]
@@ -145,6 +154,8 @@ async fn main() -> Result<()> {
         Command::Status => cli::status(&paths).await,
         Command::Accounts { all, json } => cli::accounts(&paths, all, json, !cli.no_pager).await,
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
+        Command::Export { target } => cli::export(&paths, &target).await,
+        Command::Remove { target, yes } => cli::remove(&paths, &target, yes).await,
         Command::Ledger { command } => cli::ledger(&paths, command).await,
         Command::LedgerHelper => ledger::helper().await,
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,

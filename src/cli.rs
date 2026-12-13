@@ -145,6 +145,63 @@ pub async fn accounts(paths: &Paths, all: bool, as_json: bool, pager: bool) -> R
     page(&out, pager).await
 }
 
+pub async fn export(paths: &Paths, target: &str) -> Result<()> {
+    let password = password(&format!("Password for {target}"))?;
+    let exported = client(paths)
+        .await?
+        .call("export", json!({ "target": target, "password": password }))
+        .await
+        .map_err(control)?;
+    if std::io::stdout().is_terminal() {
+        eprintln!("{}", style("anyone who sees these can take the funds; clear your scrollback after copying").yellow());
+    }
+    if let Some(xprv) = exported["xprv"].as_str() {
+        println!("seed        {}", exported["seed"].as_str().unwrap_or_default());
+        println!("xprv        {xprv}");
+        println!("derivation  {}", exported["derivation"].as_str().unwrap_or_default());
+    }
+    for key in exported["keys"].as_array().into_iter().flatten() {
+        println!("{}  {}", key["address"].as_str().unwrap_or_default(), key["privateKey"].as_str().unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub async fn remove(paths: &Paths, target: &str, yes: bool) -> Result<()> {
+    let mut c = client(paths).await?;
+    let plan = c.call("remove", json!({ "target": target, "dryRun": true })).await.map_err(control)?;
+    let unit = plan["unit"].as_str().unwrap_or_default().to_owned();
+    let addresses: Vec<&str> = plan["addresses"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match plan["path"].as_str() {
+        Some(path) => println!("removing {unit} deletes {path}, with the keys for:"),
+        None => println!("removing {unit} forgets the Ledger account (its key stays on the device):"),
+    }
+    for address in addresses.iter().take(10) {
+        println!("  {address}");
+    }
+    match addresses.len() {
+        0 => println!("  (address unknown until first unlock)"),
+        n if n > 10 => println!("  … and {} more", n - 10),
+        _ => {}
+    }
+    let needs_password = plan["needsPassword"].as_bool().unwrap_or(false);
+    if needs_password {
+        println!("{}", style(format!("this can't be undone; run `rahakott export {target}` first if you have no other backup")).yellow());
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("pass -y to remove without a terminal");
+        }
+        if !dialoguer::Confirm::new().with_prompt(format!("Remove {unit}?")).default(false).interact()? {
+            println!("nothing removed");
+            return Ok(());
+        }
+    }
+    let password = if needs_password { Some(password(&format!("Password for {unit}"))?) } else { None };
+    c.call("remove", json!({ "target": target, "password": password })).await.map_err(control)?;
+    println!("removed {unit}");
+    Ok(())
+}
+
 /// Shows `text` through `$RAHAKOTT_PAGER` or `$PAGER` (default `less`, with `LESS=FRX` unless
 /// `LESS` is set, so a screenful prints as is), or prints it when stdout isn't a terminal.
 async fn page(text: &str, enabled: bool) -> Result<()> {

@@ -21,6 +21,7 @@ use crate::{
     ens::Ens,
     verified::{Etherscan, Sourcify, Verified},
     keyring::{AccountView, Keyring, Unit},
+    keystore::frame::{self, SignerKind},
     ledger::{self, LedgerAccount, LedgerProxy},
     queue::{NewItem, Payload, Queue, Waiter},
     rpc::{self, RpcError},
@@ -411,6 +412,88 @@ impl Daemon {
             .find(|s| s.address() == address)
             .map(WalletSigner::Local)
             .ok_or_else(|| ControlError::new(format!("keystore doesn't hold {address}")))
+    }
+
+    // ---- export and remove ----
+
+    /// Reveals keys: an address's private key, every key in a Foundry keystore or Frame ring, or
+    /// a Frame seed signer's seed and root xprv.
+    pub async fn export(&self, target: &str, password: String) -> Result<Value, ControlError> {
+        self.rescan();
+        let unit = self.keyring.lock().unwrap().resolve(target)?;
+        let only = target.parse::<Address>().ok();
+        if let (Unit::Frame(s), None) = (&unit, only)
+            && s.kind == SignerKind::Seed
+        {
+            let signer = s.clone();
+            let password = zeroize::Zeroizing::new(password);
+            let (seed, xprv) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let seed = signer.seed(&password)?;
+                Ok((const_hex::encode_prefixed(&*seed), frame::root_xprv(&seed)?.to_string()))
+            })
+            .await
+            .map_err(|e| ControlError::new(e.to_string()))??;
+            return Ok(json!({ "unit": unit.label(), "seed": seed, "xprv": xprv, "derivation": "m/44'/60'/0'/0/<index>" }));
+        }
+        let keys: Vec<Value> = decrypt(unit.clone(), password)
+            .await?
+            .into_iter()
+            .filter(|k| only.is_none_or(|a| a == k.address()))
+            .map(|k| json!({ "address": k.address(), "privateKey": const_hex::encode_prefixed(k.to_bytes()) }))
+            .collect();
+        Ok(json!({ "unit": unit.label(), "keys": keys }))
+    }
+
+    /// Deletes the keystore file behind `target` (or forgets a Ledger account) after checking the
+    /// password. A dry run only says what would go.
+    pub async fn remove(&self, target: &str, password: Option<String>, dry_run: bool) -> Result<Value, ControlError> {
+        self.rescan();
+        let unit = {
+            let keyring = self.keyring.lock().unwrap();
+            if let Ok(address) = target.parse::<Address>() {
+                let holders: Vec<String> = keyring.units_for(address).map(Unit::label).collect();
+                if holders.len() > 1 {
+                    return Err(ControlError::new(format!(
+                        "{address} is in {}; name the one to remove",
+                        holders.join(" and ")
+                    )));
+                }
+            }
+            keyring.resolve(target)?
+        };
+        let path = unit.path().map(|p| p.to_path_buf());
+        let mut summary = json!({
+            "unit": unit.label(),
+            "path": path,
+            "addresses": unit.addresses(),
+            "needsPassword": path.is_some(),
+        });
+        if dry_run {
+            return Ok(summary);
+        }
+        let Some(path) = path else {
+            self.ledger_remove(target)?;
+            return Ok(summary);
+        };
+        let password = password.ok_or_else(|| ControlError::new(format!("removing {} needs its password", unit.label())))?;
+        let addresses: Vec<Address> = decrypt(unit.clone(), password).await?.iter().map(|k| k.address()).collect();
+        summary["addresses"] = json!(addresses);
+        std::fs::remove_file(&path).map_err(|e| ControlError::new(format!("can't delete {}: {e}", path.display())))?;
+        self.state.lock().unwrap().foundry_addresses.remove(&path);
+        self.rescan();
+        // Keys another keystore still holds stay unlocked.
+        let mut keyring = self.keyring.lock().unwrap();
+        let gone: Vec<Address> = addresses.into_iter().filter(|a| !keyring.contains(*a)).collect();
+        keyring.forget(&gone);
+        drop(keyring);
+        let orphaned = self.selected().is_some_and(|a| !self.keyring.lock().unwrap().contains(a));
+        if orphaned {
+            self.state.lock().unwrap().selected = None;
+            self.emit(WalletEvent::AccountsChanged);
+        }
+        self.save_state();
+        tracing::info!(unit = unit.label(), path = %path.display(), "removed");
+        Ok(summary)
     }
 
     // ---- ledger ----
