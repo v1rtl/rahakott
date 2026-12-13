@@ -17,6 +17,7 @@ use alloy::primitives::Address;
 use crate::{
     assets,
     daemon::{ApproveParams, ControlError, Daemon},
+    ledger::LedgerAccount,
     rpc::CLIENT_VERSION,
 };
 
@@ -199,6 +200,32 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let Chain { origin, chain } = param(p)?;
             let (origin, chain_id) = d.switch_chain(&origin, &chain)?;
             Ok(json!({ "origin": origin, "chainId": chain_id, "chain": d.chain_label(chain_id) }))
+        }
+        "ledger_addresses" | "ledger_add" => {
+            #[derive(Deserialize)]
+            struct Paths {
+                paths: Vec<String>,
+            }
+            let Paths { paths } = param(p)?;
+            let view = |a: &LedgerAccount| json!({ "address": a.address, "path": a.path, "label": a.label() });
+            if req.method == "ledger_add" {
+                return Ok(json!(d.ledger_add(paths).await?.iter().map(view).collect::<Vec<_>>()));
+            }
+            let accounts = d.ledger_addresses(paths).await?;
+            let views: Vec<Value> = accounts
+                .iter()
+                .map(|(a, added)| {
+                    let mut v = view(a);
+                    v["added"] = json!(added);
+                    v
+                })
+                .collect();
+            Ok(json!(views))
+        }
+        "ledger_remove" => {
+            let Target { target } = param(p)?;
+            let account = d.ledger_remove(&target)?;
+            Ok(json!({ "address": account.address, "path": account.path, "label": account.label() }))
         }
         "tokens_list" => Ok(json!(d.state.lock().unwrap().tokens)),
         "tokens_add" => {

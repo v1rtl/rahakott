@@ -8,7 +8,6 @@ use alloy::{
     primitives::{Address, Bytes, TxKind, U256, utils::format_units},
     providers::{DynProvider, Provider},
     rpc::types::{TransactionRequest, state::StateOverride},
-    signers::local::PrivateKeySigner,
     transports::TransportError,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +21,7 @@ use crate::{
     privacypools::{self, PoolCall},
     rpc::RpcError,
     safe::{self, SafeTx},
+    signer::WalletSigner,
 };
 
 /// Blob gas per blob (EIP-4844).
@@ -452,7 +452,7 @@ impl FeeOverrides {
 }
 
 /// Signs a complete transaction and returns the EIP-2718 encoding.
-pub async fn sign(tx: &PreparedTx, signer: PrivateKeySigner) -> Result<Bytes, String> {
+pub async fn sign(tx: &PreparedTx, signer: WalletSigner) -> Result<Bytes, String> {
     if tx.request.gas.is_none() {
         return Err("gas limit is unknown because estimation failed; pass --gas-limit".into());
     }

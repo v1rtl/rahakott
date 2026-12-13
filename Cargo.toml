@@ -7,7 +7,9 @@ edition = "2024"
 aes = "0.8"
 alloy = { version = "2.7.0", features = ["full", "signer-keystore", "signer-mnemonic", "eip712", "ens"] }
 alloy-chains = "0.2"
+alloy-signer-ledger = { version = "2.7.0", features = ["eip712", "eip7702"] }
 anyhow = "1.0.105"
+async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws"] }
 cbc = { version = "0.1", features = ["std"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
