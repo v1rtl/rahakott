@@ -6,12 +6,15 @@
 //! signers, or hex private keys joined with `:` for `ring` signers. There is no MAC, so a wrong
 //! password is only reliably caught by checking the derived addresses against `addresses`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{Context, Result, bail, ensure};
-use coins_bip32::{prelude::SigningKey, xkeys::XPriv};
+use coins_bip32::{
+    prelude::{Hint, SigningKey},
+    xkeys::XPriv,
+};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -33,6 +36,9 @@ pub struct FrameSigner {
     pub addresses: Vec<Address>,
     pub encrypted_keys: Option<String>,
     pub encrypted_seed: Option<String>,
+    /// The signer file, set by `scan`.
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 /// Reads every signer file in `dir`. Unreadable files are skipped, as Frame does.
@@ -43,7 +49,7 @@ pub fn scan(dir: &Path) -> Vec<FrameSigner> {
             let path = entry.ok()?.path();
             let raw = std::fs::read(&path).ok()?;
             match serde_json::from_slice::<FrameSigner>(&raw) {
-                Ok(signer) if !signer.addresses.is_empty() => Some(signer),
+                Ok(signer) if !signer.addresses.is_empty() => Some(FrameSigner { path, ..signer }),
                 Ok(_) => None,
                 Err(err) => {
                     tracing::warn!(path = %path.display(), %err, "skipping Frame signer file");
@@ -72,9 +78,7 @@ impl FrameSigner {
                     .collect::<Result<Vec<_>>>()?
             }
             SignerKind::Seed => {
-                let blob = self.encrypted_seed.as_deref().context("seed signer has no seed")?;
-                let plain = decrypt(blob, password)?;
-                let seed = Zeroizing::new(const_hex::decode(plain.as_bytes())?);
+                let seed = self.seed(password)?;
                 (0..self.addresses.len()).map(|index| derive(&seed, index)).collect::<Result<_>>()?
             }
         };
@@ -85,6 +89,23 @@ impl FrameSigner {
         }
         Ok(signers)
     }
+
+    /// Decrypts a seed signer's BIP39 seed, checked against its first address. Frame keeps the
+    /// seed, not the mnemonic, and the words can't be recovered from it.
+    pub fn seed(&self, password: &str) -> Result<Zeroizing<Vec<u8>>> {
+        ensure!(self.kind == SignerKind::Seed, "only seed signers have a seed");
+        let blob = self.encrypted_seed.as_deref().context("seed signer has no seed")?;
+        let plain = decrypt(blob, password)?;
+        let seed = Zeroizing::new(const_hex::decode(plain.as_bytes()).context("invalid password")?);
+        ensure!(derive(&seed, 0)?.address() == self.addresses[0], "invalid password");
+        Ok(seed)
+    }
+}
+
+/// The BIP32 root key of a seed, as an `xprv` (without a hint, coins-bip32 writes a SegWit
+/// `zprv`, which Ethereum tools don't read).
+pub fn root_xprv(seed: &[u8]) -> Result<Zeroizing<String>> {
+    Ok(XPriv::root_from_seed(seed, Some(Hint::Legacy))?.to_base58())
 }
 
 fn derive(seed: &[u8], index: usize) -> Result<PrivateKeySigner> {
@@ -188,6 +209,14 @@ pub mod tests {
         let keys = signer.unlock("hunter2hunter2").unwrap();
         assert_eq!(keys[1].address(), ADDR1.parse::<Address>().unwrap());
         assert!(signer.unlock("wrong password").is_err());
+        assert!(signer.seed("wrong password").is_err());
+        // The exported root key derives the same accounts.
+        let xprv = root_xprv(&signer.seed("hunter2hunter2").unwrap()).unwrap();
+        assert!(xprv.starts_with("xprv"));
+        let xprv: XPriv = xprv.parse().unwrap();
+        let child = xprv.derive_path("m/44'/60'/0'/0/0").unwrap();
+        let key: &SigningKey = child.as_ref();
+        assert_eq!(const_hex::encode(key.to_bytes()), KEY0);
     }
 
     /// A ciphertext produced by Node's `crypto` (Frame's own code), not by `encrypt` above.

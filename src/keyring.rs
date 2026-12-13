@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use alloy::{primitives::Address, signers::local::PrivateKeySigner};
@@ -29,6 +29,24 @@ impl Unit {
             Self::Foundry(k) => format!("foundry:{}", k.name),
             Self::Frame(s) => format!("frame:{}", &s.id[..s.id.len().min(8)]),
             Self::Ledger(a) => a.label(),
+        }
+    }
+
+    /// The file holding the keys; Ledger accounts have none.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Foundry(k) => Some(&k.path),
+            Self::Frame(s) => Some(&s.path),
+            Self::Ledger(_) => None,
+        }
+    }
+
+    /// The addresses known without unlocking.
+    pub fn addresses(&self) -> Vec<Address> {
+        match self {
+            Self::Foundry(k) => k.address.into_iter().collect(),
+            Self::Frame(s) => s.addresses.clone(),
+            Self::Ledger(a) => vec![a.address],
         }
     }
 
@@ -161,11 +179,12 @@ impl Keyring {
     }
 
     pub fn unit_for(&self, address: Address) -> Option<&Unit> {
-        self.units.iter().find(|unit| match unit {
-            Unit::Foundry(k) => k.address == Some(address),
-            Unit::Frame(s) => s.addresses.contains(&address),
-            Unit::Ledger(a) => a.address == address,
-        })
+        self.units_for(address).next()
+    }
+
+    /// Every unit holding `address`; the same key can be in a Foundry keystore and a Frame signer.
+    pub fn units_for(&self, address: Address) -> impl Iterator<Item = &Unit> {
+        self.units.iter().filter(move |unit| unit.addresses().contains(&address))
     }
 
     pub fn ledger(&self, address: Address) -> Option<LedgerAccount> {
@@ -190,13 +209,18 @@ impl Keyring {
         self.unlocked.get(&address).cloned()
     }
 
+    /// Drops the unlocked keys of `addresses`.
+    pub fn forget(&mut self, addresses: &[Address]) {
+        for address in addresses {
+            self.unlocked.remove(address);
+        }
+    }
+
     /// Locks one unit, or everything when `unit` is `None`. Returns the addresses locked.
     pub fn lock(&mut self, unit: Option<&Unit>) -> Vec<Address> {
         let addresses: Vec<Address> = match unit {
             None => self.unlocked.keys().copied().collect(),
-            Some(Unit::Foundry(k)) => k.address.into_iter().collect(),
-            Some(Unit::Frame(s)) => s.addresses.clone(),
-            Some(Unit::Ledger(_)) => vec![],
+            Some(unit) => unit.addresses(),
         };
         addresses.into_iter().filter(|a| self.unlocked.remove(a).is_some()).collect()
     }

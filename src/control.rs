@@ -174,6 +174,22 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let Unlock { target, password } = param(p)?;
             Ok(json!(d.unlock(&target, password).await?))
         }
+        "export" => {
+            let Unlock { target, password } = param(p)?;
+            d.export(&target, password).await
+        }
+        "remove" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Remove {
+                target: String,
+                password: Option<String>,
+                #[serde(default)]
+                dry_run: bool,
+            }
+            let Remove { target, password, dry_run } = param(p)?;
+            d.remove(&target, password, dry_run).await
+        }
         "lock" => {
             let OptTarget { target } = param(p)?;
             Ok(json!(d.lock(target.as_deref())?))
