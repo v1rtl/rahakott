@@ -40,6 +40,9 @@ struct Cli {
     /// Colour output: `auto` colours only a terminal.
     #[arg(long, global = true, value_enum, default_value_t = Color::Auto)]
     color: Color,
+    /// Print long output directly instead of through `$PAGER`.
+    #[arg(short = 'P', long, global = true)]
+    no_pager: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -59,7 +62,7 @@ enum Command {
     Status,
     /// List accounts from Foundry and Frame keystores and added Ledger accounts.
     Accounts {
-        /// Show every address of Frame seed signers.
+        /// Show every address of Frame seed signers, not just the first 10.
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -140,7 +143,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Status => cli::status(&paths).await,
-        Command::Accounts { all, json } => cli::accounts(&paths, all, json).await,
+        Command::Accounts { all, json } => cli::accounts(&paths, all, json, !cli.no_pager).await,
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
         Command::Ledger { command } => cli::ledger(&paths, command).await,
         Command::LedgerHelper => ledger::helper().await,
