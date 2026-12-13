@@ -32,6 +32,17 @@ impl Unit {
         }
     }
 
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::Foundry(_) => "foundry",
+            Self::Frame(s) => match s.kind {
+                SignerKind::Seed => "frame-seed",
+                SignerKind::Ring => "frame-ring",
+            },
+            Self::Ledger(_) => "ledger",
+        }
+    }
+
     /// The file holding the keys; Ledger accounts have none.
     pub fn path(&self) -> Option<&Path> {
         match self {
@@ -129,7 +140,7 @@ impl Keyring {
                 Unit::Foundry(k) => views.push(AccountView {
                     address: k.address,
                     unit: unit.label(),
-                    source: "foundry",
+                    source: unit.source(),
                     index: None,
                     unlocked: k.address.is_some_and(|a| self.unlocked.contains_key(&a)),
                     selected: k.address.is_some() && k.address == selected,
@@ -139,10 +150,7 @@ impl Keyring {
                         views.push(AccountView {
                             address: Some(*address),
                             unit: unit.label(),
-                            source: match s.kind {
-                                SignerKind::Seed => "frame-seed",
-                                SignerKind::Ring => "frame-ring",
-                            },
+                            source: unit.source(),
                             index: (s.kind == SignerKind::Seed).then_some(index),
                             unlocked: self.unlocked.contains_key(address),
                             selected: Some(*address) == selected,
@@ -152,7 +160,7 @@ impl Keyring {
                 Unit::Ledger(a) => views.push(AccountView {
                     address: Some(a.address),
                     unit: unit.label(),
-                    source: "ledger",
+                    source: unit.source(),
                     index: None,
                     unlocked: false,
                     selected: Some(a.address) == selected,

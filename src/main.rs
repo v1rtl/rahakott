@@ -63,9 +63,13 @@ enum Command {
     Status,
     /// List accounts from Foundry and Frame keystores and added Ledger accounts.
     Accounts {
-        /// Show every address of Frame seed signers, not just the first 10.
+        /// Show every address of Frame seed signers when printing without a pager, not just the
+        /// first 10 (the pager always shows them).
         #[arg(long)]
         all: bool,
+        /// Show only unlocked accounts.
+        #[arg(long)]
+        unlocked: bool,
         #[arg(long)]
         json: bool,
     },
@@ -163,7 +167,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Status => cli::status(&paths).await,
-        Command::Accounts { all, json } => cli::accounts(&paths, all, json, !cli.no_pager).await,
+        Command::Accounts { all, unlocked, json } => cli::accounts(&paths, all, unlocked, json, !cli.no_pager).await,
         Command::Unlock { target } => cli::unlock(&paths, &target).await,
         Command::Export { target } => cli::export(&paths, &target).await,
         Command::Remove { target, yes } => cli::remove(&paths, &target, yes).await,
