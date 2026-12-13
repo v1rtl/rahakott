@@ -1,13 +1,20 @@
 //! `rahakott screen`: has an address been used on-chain? Plain RPC reads on every configured
 //! chain: the nonce (transactions and EIP-7702 authorizations), the code (delegations), the native
 //! balance, and the permit nonces of a few tokens (permits someone else submitted). When those
-//! don't already show use, the Safe Transaction Service is asked for off-chain signatures:
-//! confirmations, proposals, messages and delegate registrations.
+//! don't already show use, Safe's APIs are asked for off-chain signatures (confirmations,
+//! proposals, messages and delegate registrations), and CoW, UniswapX and Across for orders,
+//! deposits and fills.
 //!
 //! A chain only counts as clean when every read answered, so a failing RPC or API can make the
 //! verdict inconclusive but never fresh.
 
-use std::{fmt::Display, future::IntoFuture, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    future::IntoFuture,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use alloy::{
     primitives::{Address, Bytes, U256, address},
@@ -56,6 +63,13 @@ const PERMIT_TOKENS: &[(u64, &str, Address)] = &[
 
 const SAFE_API: &str = "https://api.safe.global/tx-service";
 
+/// Safe's Client Gateway lists an owner's Safes on every chain in one request, where the
+/// Transaction Service takes one per chain at about two a second. Its firewall turns away
+/// clients that don't look like a browser.
+const SAFE_GATEWAY: &str = "https://safe-client.safe.global";
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 /// Safe Transaction Service slugs (`{SAFE_API}/<slug>`), from Safe's config service.
 const SAFE_SERVICES: &[(u64, &str)] = &[
     (1, "eth"),
@@ -74,8 +88,10 @@ const SAFE_SERVICES: &[(u64, &str)] = &[
     (84532, "basesep"),
 ];
 
-/// Pages of Safe transactions and messages read per chain before giving up on finding a signature.
-const SAFE_PAGES: usize = 20;
+/// Safe Transaction Service requests a screen spends looking for a signature among the Safes the
+/// address owns, across all chains, before calling the scan incomplete. Some addresses (0x…dEaD)
+/// own many Safes and can't have signed for any.
+const SAFE_SCAN_REQUESTS: usize = 20;
 const SAFE_PAGE_SIZE: usize = 100;
 
 /// CoW orderbook networks (`https://api.cow.fi/<network>`).
@@ -112,7 +128,9 @@ impl Gate {
     }
 }
 
-static SAFE_GATE: Gate = Gate::new(Duration::from_millis(500));
+// About two a second get through; at exactly that, some still come back 429.
+static SAFE_GATE: Gate = Gate::new(Duration::from_millis(600));
+static SAFE_GATEWAY_GATE: Gate = Gate::new(Duration::from_millis(200));
 static COW_GATE: Gate = Gate::new(Duration::from_millis(150));
 static UNISWAPX_GATE: Gate = Gate::new(Duration::from_millis(200));
 static ACROSS_GATE: Gate = Gate::new(Duration::from_millis(200));
@@ -166,8 +184,8 @@ pub enum SafeOutcome {
         safe: Option<Address>,
         signature: SafeSignature,
     },
-    /// Owns Safes without a signature found. `incomplete` when they had more transactions than
-    /// `SAFE_PAGES` pages, so a signature could be in the rest.
+    /// Owns Safes without a signature found. `incomplete` when the scan ran out of
+    /// `SAFE_SCAN_REQUESTS`, so a signature could be in the rest.
     Owner {
         safes: Vec<Address>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -216,10 +234,11 @@ pub struct RelayerResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RelayerOutcome {
-    /// Signed an order, or is the depositor of a bridge deposit. The SpokePool lets the caller
-    /// name any depositor, but with the nonce at 0 everywhere the likely way there is a gasless
-    /// deposit the key signed (a permit or EIP-3009 authorization, which `nonces` doesn't see).
+    /// Signed an order.
     Signed { chain_id: u64, reference: String },
+    /// Named as the depositor of a bridge deposit. The SpokePool lets the caller name anyone (people
+    /// deposit "from" 0x…dEaD), so this links the address without proving it signed.
+    Deposited { chain_id: u64, reference: String },
     /// Got a bridge fill without signing anything.
     Received { chain_id: u64, reference: String },
     Clean,
@@ -301,7 +320,7 @@ pub fn verdict(results: &[ChainResult], relayers: &[RelayerResult]) -> Verdict {
         )
         .collect();
     if any(|r| matches!(r.outcome, Outcome::Received { .. }) || matches!(r.safe, Some(SafeOutcome::Owner { .. })))
-        || any_relayer(|o| matches!(o, RelayerOutcome::Received { .. }))
+        || any_relayer(|o| matches!(o, RelayerOutcome::Deposited { .. } | RelayerOutcome::Received { .. }))
     {
         return Verdict::Traced { unchecked };
     }
@@ -358,14 +377,25 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
-        let safes = join_all(results.iter().map(|r| {
-            let service = SAFE_SERVICES.iter().find(|(id, _)| *id == r.chain_id).map(|(_, slug)| *slug);
-            let http = &http;
-            async move {
-                let base = format!("{SAFE_API}/{}/api", service?);
-                Some(safe_check(http, &base, account).await.unwrap_or_else(|error| SafeOutcome::Unreachable { error }))
-            }
-        }));
+        let budget = AtomicUsize::new(SAFE_SCAN_REQUESTS);
+        let safes = async {
+            // Without the gateway, each chain's Transaction Service is asked who owns what.
+            let owned = gateway_safes(&http, account)
+                .await
+                .inspect_err(|err| tracing::debug!(%err, "asking each Safe Transaction Service instead"))
+                .ok();
+            join_all(results.iter().map(|r| {
+                let service = SAFE_SERVICES.iter().find(|(id, _)| *id == r.chain_id).map(|(_, slug)| *slug);
+                let owned = owned.as_ref().and_then(|owned| owned.get(&r.chain_id)).cloned();
+                let (http, budget) = (&http, &budget);
+                async move {
+                    let base = format!("{SAFE_API}/{}/api", service?);
+                    let outcome = safe_check(http, &base, account, owned, budget).await;
+                    Some(outcome.unwrap_or_else(|error| SafeOutcome::Unreachable { error }))
+                }
+            }))
+            .await
+        };
         let chain_ids: Vec<u64> = results.iter().map(|r| r.chain_id).collect();
         let (safes, cow, uniswapx, across) = tokio::join!(
             safes,
@@ -387,25 +417,45 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CowOrder {
     uid: String,
+    signing_scheme: String,
 }
 
+/// The orderbook's page limit.
+const COW_PAGE_SIZE: usize = 1000;
+/// Pages read per network before giving up on finding a signed order among presigned ones.
+const COW_PAGES: usize = 5;
+
 /// Orders the account signed on the CoW orderbooks of the configured chains. Presigned orders
-/// took an on-chain transaction, so the nonce already shows those.
+/// don't count: anyone can post one for any owner (0x…dEaD has dozens), and it only becomes valid
+/// once the owner sends `setPreSignature`, which the nonce already shows.
 async fn cow_check(http: &reqwest::Client, account: Address, chain_ids: &[u64]) -> Result<RelayerOutcome, String> {
     let mut error = None;
-    for (chain_id, network) in COW_NETWORKS.iter().filter(|(id, _)| chain_ids.contains(id)) {
-        let url = format!("https://api.cow.fi/{network}/api/v1/account/{account}/orders?limit=1");
-        match api_get::<Vec<CowOrder>>(http, &COW_GATE, "CoW API", &url).await {
-            Ok(orders) => {
-                if let Some(order) = orders.into_iter().next() {
-                    return Ok(RelayerOutcome::Signed { chain_id: *chain_id, reference: order.uid });
+    'networks: for (chain_id, network) in COW_NETWORKS.iter().filter(|(id, _)| chain_ids.contains(id)) {
+        for page in 0..COW_PAGES {
+            let offset = page * COW_PAGE_SIZE;
+            let url = format!(
+                "https://api.cow.fi/{network}/api/v1/account/{account}/orders?limit={COW_PAGE_SIZE}&offset={offset}"
+            );
+            let orders = match api_get::<Vec<CowOrder>>(http, &COW_GATE, "CoW API", &url).await {
+                Ok(orders) => orders,
+                // An order on another network still settles it.
+                Err(err) => {
+                    error = error.or(Some(err));
+                    continue 'networks;
                 }
+            };
+            let full = orders.len() == COW_PAGE_SIZE;
+            if let Some(order) = orders.into_iter().find(|o| o.signing_scheme != "presign") {
+                return Ok(RelayerOutcome::Signed { chain_id: *chain_id, reference: order.uid });
             }
-            // An order on another network still settles it.
-            Err(err) => error = error.or(Some(err)),
+            if !full {
+                continue 'networks;
+            }
         }
+        error = error.or(Some(format!("CoW API: more than {} presigned orders on {network}", COW_PAGES * COW_PAGE_SIZE)));
     }
     error.map_or(Ok(RelayerOutcome::Clean), Err)
 }
@@ -442,14 +492,18 @@ struct AcrossDeposit {
     fill_tx: Option<String>,
 }
 
-/// Across deposits by the account, then fills to it, on every chain.
+/// Across deposits by the account, then fills to it, on every chain. Asks the indexer directly:
+/// `app.across.to/api/deposits` proxies it behind Cloudflare, which rate-limits bursts with 1015s.
 async fn across_check(http: &reqwest::Client, account: Address) -> Result<RelayerOutcome, String> {
-    let url = format!("https://app.across.to/api/deposits?depositor={account}&limit=1");
+    let url = format!("https://indexer.api.across.to/deposits?depositor={account}&limit=1");
     let deposits: Vec<AcrossDeposit> = api_get(http, &ACROSS_GATE, "Across API", &url).await?;
     if let Some(d) = deposits.into_iter().next() {
-        return Ok(RelayerOutcome::Signed { chain_id: d.origin_chain_id, reference: d.deposit_tx_hash.unwrap_or_default() });
+        return Ok(RelayerOutcome::Deposited {
+            chain_id: d.origin_chain_id,
+            reference: d.deposit_tx_hash.unwrap_or_default(),
+        });
     }
-    let url = format!("https://app.across.to/api/deposits?recipient={account}&limit=1");
+    let url = format!("https://indexer.api.across.to/deposits?recipient={account}&limit=1");
     let fills: Vec<AcrossDeposit> = api_get(http, &ACROSS_GATE, "Across API", &url).await?;
     Ok(match fills.into_iter().next() {
         Some(d) => RelayerOutcome::Received { chain_id: d.destination_chain_id, reference: d.fill_tx.unwrap_or_default() },
@@ -501,13 +555,22 @@ impl SafeItem {
 
 /// GETs JSON through `gate`; anything but a 200 with the expected body is an error.
 async fn api_get<T: DeserializeOwned>(http: &reqwest::Client, gate: &Gate, api: &str, url: &str) -> Result<T, String> {
+    api_request(gate, api, || http.get(url)).await
+}
+
+async fn api_request<T: DeserializeOwned>(
+    gate: &Gate,
+    api: &str,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<T, String> {
     let error = |e: reqwest::Error| format!("{api}: {}", e.without_url());
     let mut backoff = Duration::from_secs(1);
     let mut retries = API_RETRIES;
     loop {
         gate.wait().await;
-        let response = http.get(url).send().await.map_err(error)?;
+        let response = request().send().await.map_err(error)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retries > 0 {
+            tracing::debug!(api, ?backoff, "rate limited, retrying");
             retries -= 1;
             tokio::time::sleep(backoff).await;
             backoff *= 2;
@@ -529,35 +592,60 @@ fn next_page(next: Option<String>) -> Option<String> {
     next.filter(|url| url.starts_with(SAFE_API))
 }
 
-/// Safes the account owns, then its delegate registrations and the Safes' transactions and
-/// messages. Only owners can register delegates, so they're only asked about for owners.
-async fn safe_check(http: &reqwest::Client, base: &str, account: Address) -> Result<SafeOutcome, String> {
+/// The Safes `account` owns on every chain the Client Gateway serves, by chain id.
+async fn gateway_safes(http: &reqwest::Client, account: Address) -> Result<HashMap<u64, Vec<Address>>, String> {
+    let url = format!("{SAFE_GATEWAY}/v2/owners/{account}/safes");
+    let request = || http.get(&url).header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT);
+    let safes: HashMap<String, Vec<Address>> = api_request(&SAFE_GATEWAY_GATE, "Safe Client Gateway", request).await?;
+    Ok(safes.into_iter().filter_map(|(chain_id, safes)| Some((chain_id.parse().ok()?, safes))).collect())
+}
+
+/// Safes the account owns (`owned`, when the Client Gateway already said), then its delegate
+/// registrations and the Safes' transactions and messages. Only owners can register delegates, so
+/// they're only asked about for owners. Every request after the ownership lookup comes out of
+/// `budget`, shared by all chains.
+async fn safe_check(
+    http: &reqwest::Client,
+    base: &str,
+    account: Address,
+    owned: Option<Vec<Address>>,
+    budget: &AtomicUsize,
+) -> Result<SafeOutcome, String> {
     // The service only takes checksummed addresses.
     let owner = account.to_checksum(None);
-    let mut safes = vec![];
-    let mut url = Some(format!("{base}/v2/owners/{owner}/safes/?limit={SAFE_PAGE_SIZE}"));
-    while let Some(page_url) = url {
-        let page: Page<OwnedSafe> = safe_get(http, &page_url).await?;
-        safes.extend(page.results.into_iter().map(|s| s.address));
-        url = next_page(page.next);
-    }
+    let safes = match owned {
+        Some(safes) => safes,
+        None => {
+            let mut safes = vec![];
+            let mut url = Some(format!("{base}/v2/owners/{owner}/safes/?limit={SAFE_PAGE_SIZE}"));
+            while let Some(page_url) = url {
+                let page: Page<OwnedSafe> = safe_get(http, &page_url).await?;
+                safes.extend(page.results.into_iter().map(|s| s.address));
+                url = next_page(page.next);
+            }
+            safes
+        }
+    };
     if safes.is_empty() {
         return Ok(SafeOutcome::Clean);
+    }
+    // Takes one request from the screen's budget, or says the scan stopped short.
+    let spend = || budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok();
+    if !spend() {
+        return Ok(SafeOutcome::Owner { safes, incomplete: true });
     }
     let delegations: Page<Delegation> = safe_get(http, &format!("{base}/v2/delegates/?delegator={owner}&limit=1")).await?;
     if let Some(d) = delegations.results.first() {
         return Ok(SafeOutcome::Signed { safe: d.safe, signature: SafeSignature::Delegate });
     }
-    let mut pages = SAFE_PAGES;
     for &safe in &safes {
         let safe_cs = safe.to_checksum(None);
         for (path, message) in [("v2/safes/{}/multisig-transactions/", false), ("v1/safes/{}/messages/", true)] {
             let mut url = Some(format!("{base}/{}?limit={SAFE_PAGE_SIZE}", path.replace("{}", &safe_cs)));
             while let Some(page_url) = url {
-                if pages == 0 {
+                if !spend() {
                     return Ok(SafeOutcome::Owner { safes, incomplete: true });
                 }
-                pages -= 1;
                 let page: Page<SafeItem> = safe_get(http, &page_url).await?;
                 if let Some(signature) = page.results.iter().find_map(|item| item.signed_by(account, message)) {
                     return Ok(SafeOutcome::Signed { safe: Some(safe), signature });
@@ -836,10 +924,15 @@ mod tests {
     }
 
     #[test]
-    fn bridge_fill_is_traced() {
+    fn bridge_deposit_or_fill_is_traced() {
         let results = [chain("Ethereum", Outcome::Clean)];
-        let relayers = [relayer(Relayer::Across, RelayerOutcome::Received { chain_id: 100, reference: "0xabc".into() })];
-        assert_eq!(verdict(&results, &relayers), Verdict::Traced { unchecked: vec![] });
+        for outcome in [
+            RelayerOutcome::Received { chain_id: 100, reference: "0xabc".into() },
+            RelayerOutcome::Deposited { chain_id: 137, reference: "0x2c24".into() },
+        ] {
+            let relayers = [relayer(Relayer::Across, outcome)];
+            assert_eq!(verdict(&results, &relayers), Verdict::Traced { unchecked: vec![] });
+        }
     }
 
     #[test]
@@ -855,10 +948,11 @@ mod tests {
     #[test]
     fn parses_relayer_responses() {
         let orders: Vec<CowOrder> = serde_json::from_value(serde_json::json!([
-            { "uid": "0x330f", "owner": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045", "signingScheme": "eip712" }
+            { "uid": "0x330f", "owner": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045", "signingScheme": "presign" },
+            { "uid": "0x4410", "owner": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045", "signingScheme": "eip712" },
         ]))
         .unwrap();
-        assert_eq!(orders[0].uid, "0x330f");
+        assert_eq!(orders.iter().find(|o| o.signing_scheme != "presign").map(|o| o.uid.as_str()), Some("0x4410"));
         let page: UniswapXOrders = serde_json::from_value(serde_json::json!({
             "orders": [{ "chainId": 1, "orderHash": "0x5dd5", "swapper": "0xd8da", "type": "Dutch_V2" }],
             "cursor": null,

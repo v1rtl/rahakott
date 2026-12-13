@@ -15,7 +15,7 @@ use crate::{
     daemon::ControlError,
     ledger::Derivation,
     queue::{Item, QueueEvent, now_secs},
-    screen::{ChainResult, Outcome, Relayer, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
+    screen::{ChainResult, Outcome, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
     tx::FeeOverrides,
 };
 
@@ -721,24 +721,27 @@ mod tests {
             "address": address, "verdict": "used", "chains": [gnosis],
             "relayers": [
                 { "relayer": "cow", "outcome": { "kind": "signed", "chainId": 100, "reference": "0x330ff55fe5e78a469f4d" } },
-                { "relayer": "across", "outcome": { "kind": "signed", "chainId": 8453, "reference": "0x9e8c" } },
+                { "relayer": "uniswapX", "outcome": { "kind": "signed", "chainId": 8453, "reference": "0x9e8c" } },
             ],
         }));
         assert_eq!(
             screen_line(&used),
-            format!("{address}  USED          CoW order on Gnosis (0x330ff55f…), Across deposit from chain 8453 (0x9e8c)")
+            format!("{address}  USED          CoW order on Gnosis (0x330ff55f…), UniswapX order on chain 8453 (0x9e8c)")
         );
 
         let traced = report(json!({
             "address": address, "verdict": "traced", "unchecked": ["UniswapX"], "chains": [gnosis],
             "relayers": [
                 { "relayer": "uniswapX", "outcome": { "kind": "unreachable", "error": "UniswapX API: HTTP 500" } },
+                { "relayer": "across", "outcome": { "kind": "deposited", "chainId": 137, "reference": "0x2c24" } },
                 { "relayer": "across", "outcome": { "kind": "received", "chainId": 100, "reference": "0xad39" } },
             ],
         }));
         assert_eq!(
             screen_line(&traced),
-            format!("{address}  TRACED        Across fill on Gnosis (0xad39); not fully checked: UniswapX")
+            format!(
+                "{address}  TRACED        Across deposit from chain 137 (0x2c24), Across fill on Gnosis (0xad39); not fully checked: UniswapX"
+            )
         );
 
         let inconclusive = report(json!({
@@ -921,8 +924,7 @@ fn screen_line(report: &Report) -> String {
             });
             let detail = relayed(detail, &|r| match &r.outcome {
                 RelayerOutcome::Signed { chain_id, reference } => {
-                    let what = if r.relayer == Relayer::Across { "deposit from" } else { "order on" };
-                    Some(format!("{} {what} {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
+                    Some(format!("{} order on {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
                 }
                 _ => None,
             });
@@ -944,6 +946,9 @@ fn screen_line(report: &Report) -> String {
                 parts
             });
             detail = relayed(detail, &|r| match &r.outcome {
+                RelayerOutcome::Deposited { chain_id, reference } => {
+                    Some(format!("{} deposit from {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
+                }
                 RelayerOutcome::Received { chain_id, reference } => {
                     Some(format!("{} fill on {} ({})", r.relayer, chain_name(*chain_id), short(reference)))
                 }
