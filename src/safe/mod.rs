@@ -8,6 +8,7 @@ pub mod deploy;
 pub mod inspect;
 pub mod message;
 pub mod multisig;
+pub mod proposer;
 pub mod sync;
 pub mod tx;
 

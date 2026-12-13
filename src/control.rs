@@ -415,8 +415,14 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
                 #[serde(default)]
                 data: Bytes,
                 nonce: Option<U256>,
+                /// Proposed by this proposer instead of signed by owners.
+                proposer: Option<String>,
             }
-            let Send { target, chain, to, value, data, nonce } = param(p)?;
+            let Send { target, chain, to, value, data, nonce, proposer } = param(p)?;
+            let proposer = match proposer {
+                Some(p) => Some(d.ens.address(d, &p).await?),
+                None => None,
+            };
             let chain_id = d.resolve_chain(&chain)?;
             let (safe, _) = d.resolve_safe(&target)?;
             let (call, method) = match to {
@@ -424,7 +430,49 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
                 None if nonce.is_some() => ((safe, U256::ZERO, Bytes::new(), crate::safe::tx::CALL), "safe_reject"),
                 None => return Err(ControlError::new("a rejection needs the nonce it replaces")),
             };
-            d.safe_propose(&target, chain_id, call, nonce, method).await
+            d.safe_propose(&target, chain_id, call, nonce, method, proposer).await
+        }
+        "safe_proposer_list" => {
+            #[derive(Deserialize)]
+            struct List {
+                target: String,
+                #[serde(default)]
+                chains: Vec<String>,
+            }
+            let List { target, chains } = param(p)?;
+            let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
+            d.safe_proposer_list(&target, chains).await
+        }
+        "safe_proposer_add" | "safe_proposer_remove" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Proposer {
+                target: String,
+                proposer: String,
+                #[serde(default)]
+                chains: Vec<String>,
+                by: Option<String>,
+                #[serde(default)]
+                label: Option<String>,
+                expires: Option<String>,
+                #[serde(default)]
+                all_safes: bool,
+                password: Option<String>,
+                #[serde(default)]
+                dry_run: bool,
+            }
+            let Proposer { target, proposer, chains, by, label, expires, all_safes, password, dry_run } = param(p)?;
+            let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
+            let proposer = d.ens.address(d, &proposer).await?;
+            let by = match by {
+                Some(by) => Some(d.ens.address(d, &by).await?),
+                None => None,
+            };
+            if req.method == "safe_proposer_add" {
+                let label = label.unwrap_or_else(|| "rahakott".into());
+                return d.safe_proposer_add(&target, proposer, chains, by, label, expires, all_safes, password, dry_run).await;
+            }
+            d.safe_proposer_remove(&target, proposer, chains, by, password, dry_run).await
         }
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {
