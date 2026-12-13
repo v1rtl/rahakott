@@ -452,16 +452,6 @@ impl Daemon {
                 let sig = Bytes::from(sig.as_bytes().to_vec());
                 Ok((json!(sig), json!({ "signature": sig })))
             }
-            Payload::TypedDataV1 { address, hash } => {
-                let needs_password = !self.keyring.lock().unwrap().is_unlocked(address);
-                if params.dry_run {
-                    return Ok((Value::Null, json!({ "needsPassword": needs_password })));
-                }
-                let signer = self.signer(address, params.password.clone()).await.map_err(err)?;
-                let sig = signer.sign_hash(&hash).await.map_err(|e| err(ControlError::new(e.to_string())))?;
-                let sig = Bytes::from(sig.as_bytes().to_vec());
-                Ok((json!(sig), json!({ "signature": sig })))
-            }
             Payload::Access { address, origin } => {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));

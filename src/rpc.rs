@@ -21,7 +21,6 @@ use crate::{
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
     subscriptions, tx,
-    typed_v1::LegacyTypedData,
 };
 
 pub const CLIENT_VERSION: &str = concat!("rahakott/v", env!("CARGO_PKG_VERSION"));
@@ -39,7 +38,6 @@ const PROTECTED: &[&str] = &[
     "personal_sign",
     "eth_sign",
     "eth_signTypedData",
-    "eth_signTypedData_v1",
     "eth_signTypedData_v3",
     "eth_signTypedData_v4",
     "wallet_sendCalls",
@@ -285,9 +283,8 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
             })
         }
         "personal_sign" | "eth_sign" => sign_message(d, ctx, method, &p).await,
-        "eth_signTypedData" | "eth_signTypedData_v1" | "eth_signTypedData_v3" | "eth_signTypedData_v4" => {
-            sign_typed_data(d, ctx, method, &p).await
-        }
+        "eth_signTypedData" | "eth_signTypedData_v3" | "eth_signTypedData_v4" => sign_typed_data(d, ctx, method, &p).await,
+        "eth_signTypedData_v1" => Err(legacy_typed_data(method)),
         "personal_ecRecover" => {
             let message = message_bytes(p.first())?;
             let sig: Signature = serde_json::from_value::<Bytes>(p.get(1).cloned().unwrap_or_default())
@@ -422,10 +419,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         None => return Err(RpcError::invalid_params("missing typed data")),
     };
     if data.is_array() {
-        return sign_typed_data_v1(d, ctx, method, address, &data).await;
-    }
-    if method == "eth_signTypedData_v1" {
-        return Err(RpcError::invalid_params("eth_signTypedData_v1 expects an array of {type, name, value}"));
+        return Err(legacy_typed_data(method));
     }
     let typed: TypedData =
         serde_json::from_value(data.clone()).map_err(|e| RpcError::invalid_params(format!("invalid typed data: {e}")))?;
@@ -476,34 +470,8 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
     waiter.wait().await
 }
 
-async fn sign_typed_data_v1(
-    d: &Arc<Daemon>,
-    ctx: &Ctx,
-    method: &str,
-    address: Address,
-    data: &Value,
-) -> Result<Value, RpcError> {
-    if method == "eth_signTypedData_v3" || method == "eth_signTypedData_v4" {
-        return Err(RpcError::invalid_params(format!("{method} expects an EIP-712 object, not legacy typed data")));
-    }
-    let typed = LegacyTypedData::parse(data).map_err(RpcError::invalid_params)?;
-    let hash = typed.hash();
-    let mut details = vec![("account".to_owned(), address.to_string()), ("format".into(), "legacy typed data (v1)".into())];
-    details.extend(typed.rows());
-    details.push(("hash".into(), hash.to_string()));
-    let waiter = d.push(NewItem {
-        kind: Kind::TypedData,
-        origin: ctx.origin.clone(),
-        method: method.into(),
-        account: Some(address),
-        chain_id: ctx.chain_id,
-        summary: format!("sign legacy typed data: {}", typed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")),
-        details,
-        data: data.clone(),
-        payload: Payload::TypedDataV1 { address, hash },
-        dedupe: None,
-    }).await;
-    waiter.wait().await
+fn legacy_typed_data(method: &str) -> RpcError {
+    RpcError::new(-32601, format!("{method} with legacy (v1) typed data is not supported"))
 }
 
 async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
