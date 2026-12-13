@@ -674,23 +674,28 @@ fn fit(line: &str, indent: usize) -> String {
     }
 }
 
-fn print_item(item: &Item) {
-    print_header(item);
-    if !item.details.is_empty() {
-        println!();
-    }
-    let width = item.details.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
-    for (label, value) in &item.details {
+/// Label-value rows, labels aligned, warnings (`⚠` labels) in yellow.
+pub fn print_details(details: &[(String, String)], indent: &str) {
+    let width = details.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    for (label, value) in details {
         let warning = label.starts_with('⚠');
         let paint = |s: &str| if warning { style(s).yellow().to_string() } else { highlight(s) };
         let padded = format!("{label:<width$}");
         let label = if warning { style(padded).yellow().bold() } else { style(padded).dim() };
         let mut lines = value.lines();
-        println!("  {label}  {}", paint(lines.next().unwrap_or_default()));
+        println!("{indent}{label}  {}", paint(lines.next().unwrap_or_default()));
         for line in lines {
-            println!("  {:<width$}  {}", "", paint(line));
+            println!("{indent}{:<width$}  {}", "", paint(line));
         }
     }
+}
+
+fn print_item(item: &Item) {
+    print_header(item);
+    if !item.details.is_empty() {
+        println!();
+    }
+    print_details(&item.details, "  ");
     if !item.history.is_empty() {
         println!("\n{}", style("history:").bold());
         for entry in &item.history {

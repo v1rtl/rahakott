@@ -443,6 +443,17 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
             d.safe_proposer_list(&target, chains).await
         }
+        "safe_queue" => {
+            #[derive(Deserialize)]
+            struct Queue {
+                target: String,
+                #[serde(default)]
+                chains: Vec<String>,
+            }
+            let Queue { target, chains } = param(p)?;
+            let chains = chains.iter().map(|c| d.resolve_chain(c)).collect::<Result<Vec<_>, _>>()?;
+            d.safe_queue(&target, chains).await
+        }
         "safe_proposer_add" | "safe_proposer_remove" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
