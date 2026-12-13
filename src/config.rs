@@ -71,26 +71,76 @@ pub struct ChainOverride {
     pub explorer: Option<String>,
 }
 
-/// Chains rahakott knows without configuration: (id, name, symbol, public RPC, explorer).
+/// Chains rahakott knows without configuration: (id, name, symbol, public RPC, explorer). Every
+/// chain Safe supports is here.
 const BUILTIN_CHAINS: &[(u64, &str, &str, &str, &str)] = &[
     (1, "Ethereum", "ETH", "https://ethereum-rpc.publicnode.com", "https://etherscan.io"),
     (10, "Optimism", "ETH", "https://mainnet.optimism.io", "https://optimistic.etherscan.io"),
+    (50, "XDC", "XDC", "https://erpc.xinfin.network", "https://xdcscan.com"),
     (56, "BNB", "BNB", "https://bsc-dataseed.bnbchain.org", "https://bscscan.com"),
     (100, "Gnosis", "XDAI", "https://rpc.gnosischain.com", "https://gnosisscan.io"),
     (130, "Unichain", "ETH", "https://mainnet.unichain.org", "https://uniscan.xyz"),
     (137, "Polygon", "POL", "https://polygon-bor-rpc.publicnode.com", "https://polygonscan.com"),
+    (143, "Monad", "MON", "https://rpc.monad.xyz", "https://mainnet-beta.monvision.io"),
+    (146, "Sonic", "S", "https://rpc.soniclabs.com", "https://sonicscan.org"),
+    (196, "X Layer", "OKB", "https://rpc.xlayer.tech", "https://www.oklink.com/xlayer"),
+    (204, "opBNB", "BNB", "https://opbnb-mainnet-rpc.bnbchain.org", "https://opbnbscan.com"),
     (324, "zkSync", "ETH", "https://mainnet.era.zksync.io", "https://era.zksync.network"),
+    (480, "World Chain", "ETH", "https://worldchain-mainnet.g.alchemy.com/public", "https://worldchain-mainnet.explorer.alchemy.com"),
+    (677, "BOT Chain", "BOT", "https://rpc.botchain.ai", "https://scan.botchain.ai"),
+    (988, "Stable", "USDT0", "https://rpc.stable.xyz", "https://stablescan.xyz"),
+    (999, "HyperEVM", "HYPE", "https://rpc.hyperliquid.xyz/evm", "https://hyperevmscan.io"),
+    (1672, "Pharos", "PROS", "https://rpc.pharos.xyz", "https://pharosscan.xyz"),
+    (1875, "Whitechain", "WCH", "https://rpc.whitechain.io", "https://explorer.whitechain.io"),
+    (2818, "Morph", "ETH", "https://rpc.morphl2.io", "https://explorer.morph.network"),
+    (3338, "peaq", "PEAQ", "https://quicknode1.peaq.xyz", "https://peaqscan.xyz"),
+    (4217, "Tempo", "USD", "https://rpc.tempo.xyz", "https://explore.mainnet.tempo.xyz"),
+    (4326, "MegaETH", "ETH", "https://mainnet.megaeth.com/rpc", "https://megaeth.blockscout.com"),
+    (4663, "Robinhood Chain", "ETH", "https://rpc.mainnet.chain.robinhood.com", "https://robinhoodchain.blockscout.com"),
+    (5000, "Mantle", "MNT", "https://rpc.mantle.xyz", "https://mantlescan.xyz"),
+    (5042, "Arc", "USDC", "https://rpc.mainnet.arc.io", "https://explorer.arc.io"),
+    (8217, "Kaia", "KAIA", "https://public-en.node.kaia.io", "https://kaiascan.io"),
     (8453, "Base", "ETH", "https://mainnet.base.org", "https://basescan.org"),
+    (9745, "Plasma", "XPL", "https://rpc.plasma.to", "https://plasmascan.to"),
+    (16661, "0G", "0G", "https://evmrpc.0g.ai", "https://chainscan.0g.ai"),
+    (25363, "Fluent", "ETH", "https://rpc.fluent.xyz", "https://fluentscan.xyz"),
+    (33002, "Zero", "ZRO", "https://public.evm.zero.layerzero.network", "https://explorer.evm.zero.layerzero.network"),
+    (36900, "ADI", "ADI", "https://rpc.adifoundation.ai", "https://explorer.adifoundation.ai"),
     (42161, "Arbitrum", "ETH", "https://arb1.arbitrum.io/rpc", "https://arbiscan.io"),
+    (42220, "Celo", "CELO", "https://forno.celo.org", "https://explorer.celo.org/mainnet"),
+    (43111, "Hemi", "ETH", "https://rpc.hemi.network/rpc", "https://explorer.hemi.xyz"),
     (43114, "Avalanche", "AVAX", "https://api.avax.network/ext/bc/C/rpc", "https://snowtrace.io"),
+    (57073, "Ink", "ETH", "https://rpc-gel.inkonchain.com", "https://explorer.inkonchain.com"),
     (59144, "Linea", "ETH", "https://rpc.linea.build", "https://lineascan.build"),
+    (80094, "Berachain", "BERA", "https://rpc.berachain.com", "https://berascan.com"),
+    (102030, "Creditcoin", "CTC", "https://mainnet3.creditcoin.network", "https://creditcoin.blockscout.com"),
     (534352, "Scroll", "ETH", "https://rpc.scroll.io", "https://scrollscan.com"),
+    (747474, "Katana", "ETH", "https://rpc.katanarpc.com", "https://katanascan.com"),
+    (42424242, "GenLayer", "GEN", "https://rpc.chain.genlayer.com", "https://scan.chain.genlayer.com"),
+    (1313161554, "Aurora", "ETH", "https://mainnet.aurora.dev", "https://aurorascan.dev"),
     (11155111, "Sepolia", "ETH", "https://ethereum-sepolia-rpc.publicnode.com", "https://sepolia.etherscan.io"),
     (560048, "Hoodi", "ETH", "https://ethereum-hoodi-rpc.publicnode.com", "https://hoodi.etherscan.io"),
     (84532, "Base Sepolia", "ETH", "https://sepolia.base.org", "https://sepolia.basescan.org"),
     (421614, "Arbitrum Sepolia", "ETH", "https://sepolia-rollup.arbitrum.io/rpc", "https://sepolia.arbiscan.io"),
     (11155420, "Optimism Sepolia", "ETH", "https://sepolia.optimism.io", "https://sepolia-optimism.etherscan.io"),
+    (1001, "Kairos", "KAIA", "https://public-en-kairos.node.kaia.io", "https://kairos.kaiascan.io"),
+    (1874, "Whitechain Sepolia", "WBT", "https://rpc.testnet.whitechain.io", "https://explorer.testnet.whitechain.io"),
+    (4221, "GenLayer Bradbury", "GEN", "https://rpc.testnet-chain.genlayer.com", "https://scan.testnet-chain.genlayer.com"),
+    (5003, "Mantle Sepolia", "MNT", "https://rpc.sepolia.mantle.xyz", "https://sepolia.mantlescan.xyz"),
+    (10143, "Monad Testnet", "MON", "https://testnet-rpc.monad.xyz", "https://testnet.monadscan.com"),
+    (10200, "Gnosis Chiado", "XDAI", "https://rpc.chiadochain.net", "https://gnosis-chiado.blockscout.com"),
+    (20994, "Fluent Testnet", "ETH", "https://rpc.testnet.fluent.xyz", "https://testnet.fluentscan.xyz"),
+    (42431, "Tempo Moderato", "USD", "https://rpc.moderato.tempo.xyz", "https://explore.tempo.xyz"),
+    (46630, "Robinhood Testnet", "ETH", "https://rpc.testnet.chain.robinhood.com", "https://explorer.testnet.chain.robinhood.com"),
+    (80069, "Bepolia", "BERA", "https://bepolia.rpc.berachain.com", "https://testnet.berascan.com"),
+    (936485, "Zenith Testnet", "ZTH", "https://rpc.testnet.zenith.network", "https://explorer.testnet.zenith.network"),
+    (5042002, "Arc Testnet", "USDC", "https://arc-testnet.drpc.org", "https://testnet.arcscan.app"),
+    (11142220, "Celo Sepolia", "CELO", "https://forno.celo-sepolia.celo-testnet.org", "https://sepolia.celoscan.io"),
 ];
+
+/// Chains without a native currency, whose `eth_getBalance` answers the same placeholder (about
+/// 4·10^75) for every address.
+pub const NO_NATIVE_BALANCE: &[u64] = &[4217, 42431];
 
 fn builtin_chains() -> BTreeMap<u64, ChainConfig> {
     BUILTIN_CHAINS
@@ -270,6 +320,17 @@ mod tests {
         assert_eq!(chains[&42161].rpc, "https://example.com");
         assert_eq!(chains[&42161].name, "Arbitrum");
         assert_eq!(chains[&1], builtin_chains()[&1]);
+    }
+
+    #[test]
+    fn builtin_chains_are_unique() {
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for (id, name, ..) in BUILTIN_CHAINS {
+            assert!(ids.insert(id), "chain {id} is listed twice");
+            // `rahakott chain` finds chains by name.
+            assert!(names.insert(name.to_lowercase()), "two chains are named {name}");
+        }
     }
 
     #[test]

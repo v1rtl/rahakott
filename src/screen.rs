@@ -24,7 +24,7 @@ use alloy::{
 use futures::future::join_all;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::daemon::Daemon;
+use crate::{config::NO_NATIVE_BALANCE, daemon::Daemon};
 
 sol! {
     #[sol(rpc)]
@@ -74,18 +74,63 @@ const BROWSER_USER_AGENT: &str =
 const SAFE_SERVICES: &[(u64, &str)] = &[
     (1, "eth"),
     (10, "oeth"),
+    (50, "xdc"),
     (56, "bnb"),
     (100, "gno"),
     (130, "unichain"),
     (137, "pol"),
+    (143, "monad"),
+    (146, "sonic"),
+    (196, "okb"),
+    (204, "opbnb"),
     (324, "zksync"),
+    (480, "wc"),
+    (677, "bot"),
+    (988, "stable"),
+    (999, "hyper"),
+    (1001, "kairos"),
+    (1672, "pharos"),
+    (1874, "wch-sepolia"),
+    (1875, "wch"),
+    (2818, "morph"),
+    (3338, "peaq"),
+    (4217, "tempo"),
+    (4221, "bradbury"),
+    (4326, "mega"),
+    (4663, "robinhood"),
+    (5000, "mantle"),
+    (5003, "mnt-sep"),
+    (5042, "arc"),
+    (8217, "kaia"),
     (8453, "base"),
+    (9745, "plasma"),
+    (10143, "monad-testnet"),
+    (10200, "chi"),
+    (16661, "0g"),
+    (20994, "fluent-testnet"),
+    (25363, "fluent"),
+    (33002, "zero"),
+    (36900, "adi"),
     (42161, "arb1"),
+    (42220, "celo"),
+    (42431, "tempo-moderato"),
+    (43111, "hemi"),
     (43114, "avax"),
+    (46630, "robinhood-testnet"),
+    (57073, "ink"),
     (59144, "linea"),
-    (534352, "scr"),
-    (11155111, "sep"),
+    (80069, "bep"),
+    (80094, "berachain"),
     (84532, "basesep"),
+    (102030, "ctc"),
+    (534352, "scr"),
+    (747474, "katana"),
+    (936485, "zenith-testnet"),
+    (5042002, "arc-testnet"),
+    (11142220, "celo-sep"),
+    (11155111, "sep"),
+    (42424242, "genlayer"),
+    (1313161554, "aurora"),
 ];
 
 /// Safe Transaction Service requests a screen spends looking for a signature among the Safes the
@@ -103,6 +148,8 @@ const COW_NETWORKS: &[(u64, &str)] = &[
     (8453, "base"),
     (42161, "arbitrum_one"),
     (43114, "avalanche"),
+    (9745, "plasma"),
+    (57073, "ink"),
     (59144, "linea"),
     (11155111, "sepolia"),
 ];
@@ -360,7 +407,7 @@ pub async fn screen(d: &Daemon, account: Address) -> Report {
         }
         async move {
             let outcome = match d.provider(chain_id) {
-                Ok(provider) => check(&provider, account, symbol, &tokens).await,
+                Ok(provider) => check(&provider, account, symbol, &tokens, chain_id).await,
                 Err(err) => Outcome::Unreachable { error: err.message },
             };
             ChainResult { chain_id, name, public_rpc, outcome, safe: None }
@@ -657,14 +704,21 @@ async fn safe_check(
     Ok(SafeOutcome::Owner { safes, incomplete: false })
 }
 
-async fn check(provider: &DynProvider, account: Address, symbol: String, tokens: &[(String, Address)]) -> Outcome {
+async fn check(provider: &DynProvider, account: Address, symbol: String, tokens: &[(String, Address)], chain_id: u64) -> Outcome {
     let permits = join_all(tokens.iter().map(|(symbol, token)| async move {
         (symbol.clone(), permit_nonce(provider, *token, account).await)
     }));
+    // A chain without a native currency answers the same placeholder balance for everyone.
+    let balance = async {
+        match NO_NATIVE_BALANCE.contains(&chain_id) {
+            true => Ok(U256::ZERO),
+            false => timed("eth_getBalance", provider.get_balance(account)).await,
+        }
+    };
     let (nonce, code, balance, permits) = tokio::join!(
         timed("eth_getTransactionCount", provider.get_transaction_count(account)),
         timed("eth_getCode", provider.get_code_at(account)),
-        timed("eth_getBalance", provider.get_balance(account)),
+        balance,
         permits,
     );
     classify(Reads { nonce, code, balance, symbol, permits })
