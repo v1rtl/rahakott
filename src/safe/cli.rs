@@ -95,6 +95,17 @@ pub enum SafeCommand {
         #[command(flatten)]
         approve: SafeApproveArgs,
     },
+    /// List the transactions waiting in a Safe's queue, from the Transaction Service and those
+    /// rahakott holds: what they do, who signed and who's still needed. Unlike `rahakott queue`,
+    /// it includes those no keystore owner here can sign.
+    Queue {
+        target: String,
+        /// Only this chain, by ID or name. Repeat for each; by default every chain of the Safe.
+        #[arg(long = "chain")]
+        chains: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Forget a Safe. Nothing changes on-chain; add it again with `rahakott safe add`.
     Remove { target: String },
     /// Manage proposers: accounts that propose transactions to a Safe without being owners.
@@ -379,6 +390,15 @@ pub async fn run(paths: &Paths, cmd: SafeCommand) -> Result<()> {
             cli::approve(&mut c, approve.for_id(queued["id"].as_u64().unwrap_or_default())).await
         }
         SafeCommand::Proposer { command } => proposer(&mut c, command).await,
+        SafeCommand::Queue { target, chains, json: as_json } => {
+            let queue = call(&mut c, "safe_queue", json!({ "target": target, "chains": chains })).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&queue)?);
+            } else {
+                print_queue(&queue);
+            }
+            Ok(())
+        }
         SafeCommand::Remove { target } => {
             let removed = call(&mut c, "safe_remove", json!({ "target": target })).await?;
             println!("removed {}  {}", addr(&removed["address"]), removed["label"].as_str().unwrap_or_default());
@@ -846,6 +866,51 @@ fn print_plan(plan: &Value, owners: &[(Address, String)], threshold: u64) {
         println!("  {}  {status}", style(format!("{name:<9}")).dim());
     }
     println!();
+}
+
+fn print_queue(queue: &Value) {
+    println!("{}  {}", style(queue["label"].as_str().unwrap_or_default()).bold(), style(addr(&queue["address"])).cyan());
+    for chain in queue["chains"].as_array().into_iter().flatten() {
+        let txs = chain["txs"].as_array().cloned().unwrap_or_default();
+        let deployed = if chain["deployed"].as_bool().unwrap_or(false) { "" } else { ", not deployed" };
+        println!(
+            "\n{}  nonce {} · {} of {} owners must sign{deployed}",
+            style(chain["chain"].as_str().unwrap_or_default()).bold(),
+            chain["nonce"].as_str().unwrap_or_default(),
+            chain["threshold"],
+            chain["owners"],
+        );
+        if txs.is_empty() {
+            println!("  {}", style("nothing waiting").dim());
+        }
+        for tx in txs {
+            let signed = tx["signed"].as_array().map_or(0, Vec::len);
+            let status = tx["status"].as_str().unwrap_or_default();
+            let status = if tx["ready"].as_bool().unwrap_or(false) { style(status).green() } else { style(status).yellow() };
+            println!(
+                "\n  {}  {signed}/{} signed · {status} · {}",
+                style(format!("nonce {}", tx["nonce"].as_str().unwrap_or_default())).bold(),
+                chain["threshold"],
+                tx["summary"].as_str().unwrap_or_default(),
+            );
+            let mut details: Vec<(String, String)> = serde_json::from_value(tx["details"].clone()).unwrap_or_default();
+            // The chain's header already says the threshold.
+            details.retain(|(label, _)| label != "safe");
+            let mut sources = vec![];
+            if tx["proposed"].as_bool().unwrap_or(false) {
+                sources.push("Safe Transaction Service".to_owned());
+            }
+            if tx["held"].as_bool().unwrap_or(false) {
+                sources.push("held by rahakott".to_owned());
+            }
+            details.push(("from".into(), sources.join(", ")));
+            if let Some(id) = tx["queueId"].as_u64() {
+                details.push(("approve".into(), format!("#{id} in `rahakott queue`")));
+            }
+            cli::print_details(&details, "    ");
+        }
+    }
+    print_errors(queue);
 }
 
 fn print_safe(shown: &Value) {
