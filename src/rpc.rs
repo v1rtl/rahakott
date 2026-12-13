@@ -119,7 +119,7 @@ pub fn parse_origin(origin: Option<&str>) -> String {
     origin.into()
 }
 
-fn invalid_origin(origin: &str) -> bool {
+pub fn invalid_origin(origin: &str) -> bool {
     !origin.chars().all(|c| c.is_ascii_alphanumeric() || "/:.[]-".contains(c))
 }
 
@@ -774,5 +774,23 @@ mod tests {
         // No account is selected, so a connection request fails instead of queueing.
         assert_eq!(call("eth_requestAccounts").await.unwrap()["error"]["code"], 4001);
         assert!(d.queue.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_grants_without_a_request() {
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rpc-test-connect-home");
+        let _ = std::fs::remove_dir_all(&home);
+        let config = crate::config::Config { offline: true, ..Default::default() };
+        let d = Daemon::new(config, crate::config::Paths::new(Some(home)).unwrap()).unwrap();
+        let account = Address::repeat_byte(1);
+        d.state.lock().unwrap().selected = Some(account);
+        let source = Source { header_origin: None, extension: None, conn: None };
+        let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_accounts", "params": [] });
+
+        assert_eq!(handle(&d, &source, payload.clone()).await.unwrap()["result"], json!([]));
+        assert_eq!(d.connect("Unknown").unwrap(), ("Unknown".to_owned(), account));
+        assert_eq!(handle(&d, &source, payload).await.unwrap()["result"], json!([account]));
+        assert_eq!(d.connect("https://app.uniswap.org").unwrap().0, "app.uniswap.org");
+        assert!(d.connect("evil.com/<script>").is_err());
     }
 }

@@ -181,6 +181,25 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let Target { target } = param(p)?;
             Ok(json!(d.select(&target)?))
         }
+        "connect" => {
+            #[derive(Deserialize)]
+            struct Connect {
+                origin: String,
+            }
+            let Connect { origin } = param(p)?;
+            let (origin, account) = d.connect(&origin)?;
+            Ok(json!({ "origin": origin, "account": account }))
+        }
+        "chain" => {
+            #[derive(Deserialize)]
+            struct Chain {
+                origin: String,
+                chain: String,
+            }
+            let Chain { origin, chain } = param(p)?;
+            let (origin, chain_id) = d.switch_chain(&origin, &chain)?;
+            Ok(json!({ "origin": origin, "chainId": chain_id, "chain": d.chain_label(chain_id) }))
+        }
         "tokens_list" => Ok(json!(d.state.lock().unwrap().tokens)),
         "tokens_add" => {
             let TokenRef { chain_id, address } = param(p)?;
