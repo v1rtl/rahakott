@@ -465,7 +465,9 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         .filter(|c| d.chain(*c).is_some())
         .unwrap_or(ctx.chain_id);
     let order = match (d.provider(token_chain), d.chain(token_chain)) {
-        (Ok(provider), Some(chain)) => cow::inspect(&provider, address, &typed, &chain.symbol).await,
+        (Ok(provider), Some(chain)) => {
+            cow::inspect(&provider, &d.sigs, token_chain, address, &typed, &chain.symbol).await
+        }
         _ => None,
     };
     match &order {
