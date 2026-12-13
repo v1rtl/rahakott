@@ -11,7 +11,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::daemon::Daemon;
+use crate::{config::NO_NATIVE_BALANCE, daemon::Daemon};
 
 sol! {
     #[sol(rpc)]
@@ -60,9 +60,12 @@ pub async fn fetch(d: &Daemon, account: Address) -> Value {
         let tokens = tokens.get(&chain_id).cloned().unwrap_or_default();
         async move {
             let Ok(provider) = d.provider(chain_id) else { return (None, vec![]) };
-            let native = tokio::time::timeout(BALANCE_TIMEOUT, provider.get_balance(account)).await;
+            let native = match NO_NATIVE_BALANCE.contains(&chain_id) {
+                true => None,
+                false => tokio::time::timeout(BALANCE_TIMEOUT, provider.get_balance(account)).await.ok(),
+            };
             let native = match native {
-                Ok(Ok(balance)) => Some(json!({
+                Some(Ok(balance)) => Some(json!({
                     "address": NATIVE_CURRENCY,
                     "chainId": chain_id,
                     "name": chain.symbol,

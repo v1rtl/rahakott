@@ -198,7 +198,13 @@ impl Daemon {
             .rpc
             .parse()
             .map_err(|_| RpcError::internal(format!("invalid RPC URL for chain {chain_id}")))?;
-        let provider = ProviderBuilder::new().disable_recommended_fillers().connect_http(url).erased();
+        // Some public RPCs (XDC's) turn away requests without a user agent.
+        let http = alloy::transports::http::reqwest::Client::builder()
+            .user_agent(concat!("rahakott/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        let client = alloy::rpc::client::ClientBuilder::default().http_with_client(http, url);
+        let provider = ProviderBuilder::new().disable_recommended_fillers().connect_client(client).erased();
         self.providers.lock().unwrap().insert(chain_id, provider.clone());
         Ok(provider)
     }
