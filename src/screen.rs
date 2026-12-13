@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     config::NO_NATIVE_BALANCE,
+    cow::{COW_GATE, COW_NETWORKS},
     daemon::Daemon,
     http::{self, Gate},
     safe::api::{BROWSER_USER_AGENT, SAFE_API, SAFE_GATE, SAFE_GATEWAY, SAFE_GATEWAY_GATE, SAFE_SERVICES},
@@ -72,22 +73,6 @@ const PERMIT_TOKENS: &[(u64, &str, Address)] = &[
 const SAFE_SCAN_REQUESTS: usize = 20;
 const SAFE_PAGE_SIZE: usize = 100;
 
-/// CoW orderbook networks (`https://api.cow.fi/<network>`).
-const COW_NETWORKS: &[(u64, &str)] = &[
-    (1, "mainnet"),
-    (56, "bnb"),
-    (100, "xdai"),
-    (137, "polygon"),
-    (8453, "base"),
-    (42161, "arbitrum_one"),
-    (43114, "avalanche"),
-    (9745, "plasma"),
-    (57073, "ink"),
-    (59144, "linea"),
-    (11155111, "sepolia"),
-];
-
-static COW_GATE: Gate = Gate::new(Duration::from_millis(150));
 static UNISWAPX_GATE: Gate = Gate::new(Duration::from_millis(200));
 static ACROSS_GATE: Gate = Gate::new(Duration::from_millis(200));
 
