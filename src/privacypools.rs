@@ -47,7 +47,7 @@ pub struct Asset {
 }
 
 impl Asset {
-    fn amount(&self, amount: U256) -> String {
+    pub fn amount(&self, amount: U256) -> String {
         format!("{} {}", units(amount, self.decimals), self.symbol)
     }
 }
@@ -169,7 +169,7 @@ pub async fn inspect(provider: &DynProvider, router: Address, input: &[u8], valu
     })
 }
 
-async fn asset(provider: &DynProvider, address: Address) -> Asset {
+pub async fn asset(provider: &DynProvider, address: Address) -> Asset {
     match crate::assets::metadata(provider, address).await {
         Some(token) => Asset { address, symbol: token.symbol, decimals: token.decimals },
         None => Asset { address, symbol: format!("of token {address}"), decimals: 0 },

@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod contenthash;
 mod control;
+mod cow;
 mod daemon;
 mod decode;
 mod ens;

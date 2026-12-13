@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     assets, batch,
     config::ChainConfig,
+    cow,
     daemon::{Daemon, WalletEvent},
     queue::{Kind, NewItem, Payload},
     safe, subscriptions, tx,
@@ -457,7 +458,20 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
     {
         details.push(("⚠ chain".into(), format!("domain chain {chain} differs from the active chain {}", ctx.chain_id)));
     }
-    details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default()));
+    // Tokens are read on the domain's chain when it's one we know.
+    let token_chain = domain
+        .chain_id
+        .and_then(|c| u64::try_from(c).ok())
+        .filter(|c| d.chain(*c).is_some())
+        .unwrap_or(ctx.chain_id);
+    let order = match (d.provider(token_chain), d.chain(token_chain)) {
+        (Ok(provider), Some(chain)) => cow::inspect(&provider, address, &typed, &chain.symbol).await,
+        _ => None,
+    };
+    match &order {
+        Some(order) => details.extend(order.rows()),
+        None => details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default())),
+    }
     // A Ledger shows these two hashes instead of the fields.
     if d.keyring.lock().unwrap().ledger(address).is_some()
         && let Ok(message_hash) = typed.hash_struct()
@@ -481,11 +495,14 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         method: method.into(),
         account: Some(address),
         chain_id: ctx.chain_id,
-        summary: format!(
-            "sign typed data: {} ({})",
-            typed.primary_type,
-            domain.name.as_deref().unwrap_or("unnamed domain")
-        ),
+        summary: match &order {
+            Some(order) => format!("sign {}", order.summary()),
+            None => format!(
+                "sign typed data: {} ({})",
+                typed.primary_type,
+                domain.name.as_deref().unwrap_or("unnamed domain")
+            ),
+        },
         details,
         data,
         payload,
