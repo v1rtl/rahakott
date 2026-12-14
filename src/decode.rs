@@ -374,7 +374,8 @@ pub fn format_value(value: &DynSolValue) -> String {
 
 /// Solidity's panic codes, worded like `cast`.
 fn panic_reason(code: U256) -> &'static str {
-    match code.to::<u64>() {
+    let Ok(code) = u64::try_from(code) else { return "unknown panic code" };
+    match code {
         0x00 => "generic compiler panic",
         0x01 => "assertion failed",
         0x11 => "arithmetic underflow or overflow",
@@ -410,6 +411,11 @@ fn format_uint(u: U256) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_panic_code_is_unknown() {
+        assert_eq!(panic_reason(U256::from(1) << 64), "unknown panic code");
+    }
 
     #[test]
     fn decodes_erc20_transfer() {
