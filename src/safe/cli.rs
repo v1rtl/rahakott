@@ -694,11 +694,12 @@ async fn create(c: &mut Client, args: CreateArgs) -> Result<()> {
         }
     }
     let created = call(c, "safe_create", json!({ "config": config, "chains": chains, "name": name })).await?;
-    let label = created["label"].as_str().unwrap_or_default().to_owned();
+    let address = created["address"].as_str().ok_or_else(|| anyhow::anyhow!("safe_create returned no address"))?;
+    let label = created["label"].as_str().unwrap_or_default();
     println!("created {} {label}", addr(&created["address"]));
 
     let DeployNow::Now { from, relay } = deploy_now else {
-        println!("it's deployed with its first transaction on each chain, or by `rahakott safe deploy {label} --chain <chain>`");
+        println!("it's deployed with its first transaction on each chain, or by `rahakott safe deploy {address} --chain <chain>`");
         return Ok(());
     };
     let mut payer = from.or(config.required_sender());
@@ -711,10 +712,10 @@ async fn create(c: &mut Client, args: CreateArgs) -> Result<()> {
         if !sponsored && payer.is_none() {
             payer = Some(pick_local(&locals, &owners, "Which account pays for deploying it?")?);
         }
-        let outcome = deploy(c, &label, &chain_id, if sponsored { None } else { payer }, sponsored, args.yes).await;
+        let outcome = deploy(c, address, &chain_id, if sponsored { None } else { payer }, sponsored, args.yes).await;
         if let Err(err) = outcome {
             eprintln!("error: {err:#}");
-            eprintln!("deploy it later with `rahakott safe deploy {label} --chain {chain_id}`");
+            eprintln!("deploy it later with `rahakott safe deploy {address} --chain {chain_id}`");
         }
     }
     Ok(())
