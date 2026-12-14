@@ -200,10 +200,6 @@ pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Resu
 pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<PreparedBatch, RpcError> {
     let Request { id, chain_id, from, mut calls, atomic_required } = request;
     let provider = d.provider(chain_id)?;
-    for call in &mut calls {
-        let contract = d.verified.contract(chain_id, call.to).await;
-        call.view = tx::inspect_call(d, &provider, chain_id, call.to, call.value, &call.data, contract.as_deref()).await;
-    }
     let executors = &d.config.batch_executors;
     let mode = match (delegation(&provider, from).await?, atomic_required) {
         (Delegation::To(delegate), _) if executors.contains(&delegate) => Mode::Atomic { executor: delegate, upgrade: false },
@@ -211,6 +207,17 @@ pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<
         (_, true) => return Err(err(5760, "this account can't execute calls atomically")),
         (_, false) => Mode::Sequential,
     };
+    if matches!(mode, Mode::Atomic { .. })
+        && let Some(i) = calls.iter().position(|c| c.to.is_zero())
+    {
+        return Err(RpcError::invalid_params(format!(
+            "call {i} targets the zero address, which an atomic executor may interpret as the account itself"
+        )));
+    }
+    for call in &mut calls {
+        let contract = d.verified.contract(chain_id, call.to).await;
+        call.view = tx::inspect_call(d, &provider, chain_id, call.to, call.value, &call.data, contract.as_deref()).await;
+    }
 
     let (req, sim) = match mode {
         Mode::Atomic { executor, upgrade } => {
