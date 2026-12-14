@@ -242,6 +242,8 @@ impl Daemon {
         // Some public RPCs (XDC's) turn away requests without a user agent.
         let http = alloy::transports::http::reqwest::Client::builder()
             .user_agent(concat!("rahakott/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             // Concurrent reads open several connections; keeping them all would hold a few
             // hundred sockets across the chains.
             .pool_max_idle_per_host(1)
