@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     daemon::{ApproveParams, ControlError, Daemon},
-    queue::Payload,
+    queue::{Kind, NewItem, Payload, Waiter},
     rpc::RpcError,
     tx,
 };
@@ -86,27 +86,50 @@ impl Executor {
     }
 }
 
-/// Prepares a transaction from `safe` for the queue.
-pub async fn prepare(
+/// Reserve the nonce until the transaction is visible to the next request.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue(
     d: &Daemon,
     safe: Address,
     chain_id: u64,
     call: (Address, U256, Bytes, u8),
     nonce: Option<U256>,
-    origin: &str,
-) -> Result<PreparedSafeTx, RpcError> {
+    dapp: Option<&str>,
+    method: &str,
+    proposer: Option<Address>,
+) -> Result<(Waiter, B256), RpcError> {
+    let origin = dapp.unwrap_or("rahakott");
     let account = d.safe(safe).ok_or_else(|| RpcError::invalid_params(format!("{safe} isn't a known Safe")))?;
+    let lock = d.safe_nonce_locks.lock().unwrap().entry((safe, chain_id)).or_default().clone();
+    let _guard = lock.lock().await;
     let (owners, threshold, on_chain_nonce, deployed) = state_on(d, &account, safe, chain_id).await?;
     let nonce = match nonce {
         Some(nonce) if nonce < on_chain_nonce => {
             return Err(RpcError::invalid_params(format!("nonce {nonce} of {} is already used", account.label(safe))));
         }
         Some(nonce) => nonce,
-        None => recommended_nonce(d, safe, chain_id, on_chain_nonce, deployed).await,
+        None => recommended_nonce(d, safe, chain_id, on_chain_nonce, deployed).await?,
     };
     let (to, value, data, operation) = call;
     let tx = SafeTx::new(to, value, data, operation, nonce);
-    finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), BTreeMap::new(), false, origin).await
+    let mut prepared = finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), BTreeMap::new(), false, origin).await?;
+    prepared.proposer = proposer;
+    let hash = prepared.hash;
+    let mut details = prepared.details();
+    d.ens.annotate(d, chain_id, &mut details).await;
+    let waiter = d.push(NewItem {
+        kind: Kind::SafeTx,
+        origin: origin.into(),
+        method: method.into(),
+        account: Some(safe),
+        chain_id,
+        summary: prepared.summary(),
+        details,
+        data: prepared.data(),
+        payload: Payload::SafeTx(Box::new(prepared)),
+        dedupe: dapp.is_none().then(|| format!("safe-propose:{hash}")),
+    }).await;
+    Ok((waiter, hash))
 }
 
 /// Prepares a transaction from the Safe's queue on the Transaction Service.
@@ -163,20 +186,25 @@ async fn state_on(d: &Daemon, account: &SafeAccount, safe: Address, chain_id: u6
 
 /// The next free nonce, as Safe{Wallet} picks it: after the Safe's own, and after every
 /// transaction already queued for it.
-async fn recommended_nonce(d: &Daemon, safe: Address, chain_id: u64, on_chain: U256, deployed: bool) -> U256 {
-    let mut next = on_chain;
-    if deployed
-        && let Some(service) = d.safe_services.tx_service(chain_id)
-        && let Ok(queued) = service.queued(safe, on_chain).await
-        && let Some(last) = queued.iter().map(|t| t.nonce).max()
-    {
-        next = next.max(last + U256::from(1));
+async fn recommended_nonce(d: &Daemon, safe: Address, chain_id: u64, on_chain: U256, deployed: bool) -> Result<U256, RpcError> {
+    let mut last = None;
+    if deployed && let Some(service) = d.safe_services.tx_service(chain_id) {
+        let queued = service.queued(safe, on_chain).await.map_err(|e| {
+            RpcError::internal(format!("couldn't read the Safe Transaction Service queue for {safe} to pick a nonce: {e}"))
+        })?;
+        last = queued.iter().map(|t| t.nonce).max();
     }
+    // Read the queue first so we can't miss a transaction moving into local state.
+    last = last.max(d.queue.highest_safe_nonce(safe, chain_id));
     let state = d.state.lock().unwrap();
     for pending in state.safe_txs.values().filter(|p| p.safe == safe && p.chain_id == chain_id) {
-        next = next.max(pending.tx.nonce + U256::from(1));
+        last = last.max(Some(pending.tx.nonce));
     }
-    next
+    match last {
+        Some(U256::MAX) => Err(RpcError::internal("no free Safe nonce")),
+        Some(n) => Ok(on_chain.max(n + U256::from(1))),
+        None => Ok(on_chain),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,25 +448,7 @@ impl Daemon {
         proposer: Option<Address>,
     ) -> Result<Value, ControlError> {
         let (safe, _) = self.resolve_safe(target)?;
-        let mut prepared = prepare(self, safe, chain_id, call, nonce, "rahakott").await?;
-        prepared.proposer = proposer;
-        let hash = prepared.hash;
-        let mut details = prepared.details();
-        self.ens.annotate(self, chain_id, &mut details).await;
-        let waiter = self
-            .push(crate::queue::NewItem {
-                kind: crate::queue::Kind::SafeTx,
-                origin: "rahakott".into(),
-                method: method.into(),
-                account: Some(safe),
-                chain_id,
-                summary: prepared.summary(),
-                details,
-                data: prepared.data(),
-                payload: Payload::SafeTx(Box::new(prepared)),
-                dedupe: Some(format!("safe-propose:{hash}")),
-            })
-            .await;
+        let (waiter, hash) = enqueue(self, safe, chain_id, call, nonce, None, method, proposer).await?;
         let id = waiter.id;
         tokio::spawn(waiter.wait());
         Ok(json!({ "id": id, "safeTxHash": hash }))
@@ -605,6 +615,9 @@ async fn propose(d: &Daemon, params: &ApproveParams, ptx: &PreparedSafeTx, propo
     let signature = signer.sign_typed_data(&ptx.tx.typed_data(ptx.chain_id, ptx.safe)).await.map_err(|e| format!("signing as {proposer} failed: {e}"))?;
     let signature = Bytes::from(signature.as_bytes().to_vec());
     service.propose(ptx.safe, &ptx.tx, ptx.hash, proposer, &signature, &format!("rahakott ({})", ptx.origin)).await?;
+    // The service may not list the proposal yet when the next request arrives.
+    d.state.lock().unwrap().safe_txs.entry(ptx.hash).or_insert_with(|| ptx.pending());
+    d.save_state();
     tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %proposer, "safe transaction proposed");
     Ok((json!(ptx.hash), json!({ "safeTxHash": ptx.hash, "proposedBy": proposer, "chainId": ptx.chain_id })))
 }
@@ -847,4 +860,62 @@ async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
             "proposer": proposer,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Config, Paths},
+        safe::{account::ChainState, contracts::Version, deploy::SafeConfig},
+    };
+
+    #[tokio::test]
+    async fn concurrent_proposals_reserve_nonces_per_chain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/", axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+            axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": "0x" }))
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = Config { offline: true, ..Default::default() };
+        for chain in config.chains.values_mut() {
+            chain.rpc = rpc.clone();
+        }
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/safe-nonces");
+        let d = Daemon::new(config, Paths::new(Some(home)).unwrap()).unwrap();
+        let setup = SafeConfig {
+            owners: vec![Address::repeat_byte(1)],
+            threshold: 1,
+            version: Version::V1_4_1,
+            salt_nonce: U256::ZERO,
+            deployer: Deployer::Factory,
+        };
+        let safe = setup.address();
+        d.state.lock().unwrap().safes.insert(safe, SafeAccount {
+            name: Some("test".into()),
+            owners: setup.owners.clone(),
+            threshold: 1,
+            version: setup.version.as_str().into(),
+            config: Some(setup),
+            chains: BTreeMap::from([(1, ChainState::Counterfactual), (10, ChainState::Counterfactual)]),
+        });
+        let submit = |chain, nonce, to| d.safe_propose(
+            "test", chain, (Address::repeat_byte(to), U256::ZERO, Bytes::new(), CALL), nonce, "safe send", None,
+        );
+        let (a, b) = tokio::join!(submit(1, None, 2), submit(1, None, 3));
+        let nonce = |result: &Value| {
+            let (_, Payload::SafeTx(tx)) = d.queue.get(result["id"].as_u64().unwrap()).unwrap() else { panic!() };
+            tx.tx.nonce
+        };
+        let mut pair = [nonce(&a.unwrap()), nonce(&b.unwrap())];
+        pair.sort();
+        assert_eq!(pair, [U256::ZERO, U256::from(1)]);
+        assert_eq!(nonce(&submit(10, None, 4).await.unwrap()), U256::ZERO);
+        assert_eq!(nonce(&submit(1, Some(U256::ZERO), 5).await.unwrap()), U256::ZERO);
+        let next = submit(1, None, 6).await.unwrap();
+        assert_eq!(nonce(&next), U256::from(2));
+        assert!(d.reject(next["id"].as_u64().unwrap()));
+        assert_eq!(nonce(&submit(1, None, 7).await.unwrap()), U256::from(2));
+    }
 }

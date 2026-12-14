@@ -558,23 +558,7 @@ async fn safe_transaction(d: &Arc<Daemon>, ctx: &Ctx, safe: Address, chain_id: u
         return Err(RpcError::invalid_params("a Safe can't deploy contracts directly"));
     };
     let call = (to, req.value.unwrap_or_default(), req.input.input().cloned().unwrap_or_default(), safe::tx::CALL);
-    let prepared = safe::multisig::prepare(d, safe, chain_id, call, None, &ctx.origin).await?;
-    let mut details = prepared.details();
-    d.ens.annotate(d, chain_id, &mut details).await;
-    let waiter = d
-        .push(NewItem {
-            kind: Kind::SafeTx,
-            origin: ctx.origin.clone(),
-            method: "eth_sendTransaction".into(),
-            account: Some(safe),
-            chain_id,
-            summary: prepared.summary(),
-            details,
-            data: prepared.data(),
-            payload: Payload::SafeTx(Box::new(prepared)),
-            dedupe: None,
-        })
-        .await;
+    let (waiter, _) = safe::multisig::enqueue(d, safe, chain_id, call, None, Some(&ctx.origin), "eth_sendTransaction", None).await?;
     waiter.wait().await
 }
 
@@ -611,24 +595,9 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
 async fn safe_calls(d: &Arc<Daemon>, ctx: &Ctx, request: batch::Request) -> Result<Value, RpcError> {
     let calls: Vec<(Address, alloy::primitives::U256, Bytes)> = request.calls.iter().map(|c| (c.to, c.value, c.data.clone())).collect();
     let call = safe::multisig::batch_call(d, request.chain_id, &calls).await?;
-    let prepared = safe::multisig::prepare(d, request.from, request.chain_id, call, None, &ctx.origin).await?;
-    let safe_tx_hash = prepared.hash;
-    let mut details = prepared.details();
-    d.ens.annotate(d, request.chain_id, &mut details).await;
-    let waiter = d
-        .push(NewItem {
-            kind: Kind::SafeTx,
-            origin: ctx.origin.clone(),
-            method: "wallet_sendCalls".into(),
-            account: Some(request.from),
-            chain_id: request.chain_id,
-            summary: prepared.summary(),
-            details,
-            data: prepared.data(),
-            payload: Payload::SafeTx(Box::new(prepared)),
-            dedupe: None,
-        })
-        .await;
+    let (waiter, safe_tx_hash) = safe::multisig::enqueue(
+        d, request.from, request.chain_id, call, None, Some(&ctx.origin), "wallet_sendCalls", None,
+    ).await?;
     let outcome = waiter.wait().await?;
     let executed = serde_json::from_value::<alloy::primitives::B256>(outcome).ok().filter(|h| *h != safe_tx_hash);
     d.bundles.lock().unwrap().insert(

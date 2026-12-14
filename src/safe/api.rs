@@ -297,7 +297,13 @@ impl TxService<'_> {
             let Some(page_url) = url.take() else { break };
             let page: Page<MultisigTx> = self.get(&page_url).await?;
             txs.extend(page.results);
-            url = page.next.filter(|next| next.starts_with(SAFE_API));
+            url = page.next;
+            if url.as_ref().is_some_and(|next| !next.starts_with(&self.base)) {
+                return Err("unexpected next page in Safe transaction queue".into());
+            }
+        }
+        if url.is_some() {
+            return Err("Safe transaction queue exceeds the page limit".into());
         }
         Ok(txs)
     }

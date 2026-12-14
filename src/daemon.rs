@@ -105,6 +105,8 @@ pub struct ApproveParams {
     pub propose_as: Option<Address>,
 }
 
+type SafeNonceLocks = HashMap<(Address, u64), Arc<tokio::sync::Mutex<()>>>;
+
 pub struct Daemon {
     pub config: Config,
     pub paths: Paths,
@@ -121,6 +123,8 @@ pub struct Daemon {
     pub assets_refresh: tokio::sync::Notify,
     pub token_list: Mutex<Arc<tokenlist::Tokens>>,
     pub safe_services: safe::api::Services,
+    /// Serialize nonce selection through queue insertion for each Safe on each chain.
+    pub safe_nonce_locks: Mutex<SafeNonceLocks>,
     /// Wakes the Safe queue sync early (a Safe transaction was signed or executed).
     pub safe_refresh: tokio::sync::Notify,
     /// Safe transactions rejected from the queue, by Safe transaction hash, with who'd signed
@@ -156,6 +160,7 @@ impl Daemon {
             assets_refresh: Default::default(),
             token_list: Mutex::new(Arc::new(tokenlist::load(&paths.token_list))),
             safe_services: safe::api::Services::new(config.safe_api_key(), config.safe_services && !config.offline),
+            safe_nonce_locks: Mutex::default(),
             safe_refresh: Default::default(),
             safe_dismissed: Mutex::default(),
             safe_executions: Mutex::default(),

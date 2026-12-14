@@ -13,7 +13,7 @@ use std::{
 
 use alloy::{
     dyn_abi::TypedData,
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, U256},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -217,6 +217,14 @@ impl Queue {
         let _ = entry.outcome.send(Some(outcome));
         let _ = self.events.send(QueueEvent::Removed { id, reason: reason.into() });
         true
+    }
+
+    pub fn highest_safe_nonce(&self, safe: Address, chain_id: u64) -> Option<U256> {
+        self.prune_expired();
+        self.entries.lock().unwrap().values().filter_map(|entry| match &entry.payload {
+            Payload::SafeTx(p) if p.safe == safe && p.chain_id == chain_id => Some(p.tx.nonce),
+            _ => None,
+        }).max()
     }
 
     pub fn ids(&self) -> Vec<u64> {
