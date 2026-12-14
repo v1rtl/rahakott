@@ -116,6 +116,9 @@ async fn sync(d: &Arc<Daemon>) {
 
             for (hash, (candidate, source)) in candidates {
                 live.insert(hash);
+                if execution_pending(d, chain_id, hash).await {
+                    continue;
+                }
                 let can_sign = candidate.signed.len() < threshold as usize
                     && local.iter().any(|o| owners.contains(o) && !candidate.signed.contains(o));
                 let ready = candidate.signed.len() >= threshold as usize && candidate.nonce == nonce;
@@ -137,6 +140,27 @@ async fn sync(d: &Arc<Daemon>) {
         }
         d.queue.resolve(item.id, Err(RpcError::rejected("executed or replaced")), "executed or replaced");
     }
+}
+
+/// The Safe still has this nonce. Offer the transaction again if the submission
+/// reverted or disappeared from the node's mempool.
+async fn execution_pending(d: &Daemon, chain_id: u64, hash: B256) -> bool {
+    let Some(sent) = d.safe_executions.lock().unwrap().get(&hash).copied() else { return false };
+    match d.raw(chain_id, "eth_getTransactionReceipt", json!([sent])).await {
+        Ok(receipt) if receipt.is_null() => {
+            match d.raw(chain_id, "eth_getTransactionByHash", json!([sent])).await {
+                Ok(tx) if tx.is_null() => {}
+                _ => return true,
+            }
+        }
+        Ok(receipt) if receipt["status"] == "0x0" => {}
+        _ => return true,
+    }
+    let mut submissions = d.safe_executions.lock().unwrap();
+    if submissions.get(&hash) == Some(&sent) {
+        submissions.remove(&hash);
+    }
+    submissions.contains_key(&hash)
 }
 
 enum Source {

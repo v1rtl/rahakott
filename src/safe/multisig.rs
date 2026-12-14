@@ -550,7 +550,7 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
             }),
         ));
     };
-    if let Err(e) = check_nonce(d, &ptx).await {
+    if let Err(e) = check_nonce(d, &mut ptx).await {
         return Err(err(e, &ptx));
     }
     let result = match executor {
@@ -559,10 +559,9 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
     };
     match result {
         Ok(hash) => {
-            d.state.lock().unwrap().safe_txs.remove(&ptx.hash);
-            d.save_state();
+            // Sync retires the signatures once the Safe's nonce advances.
             d.safe_executions.lock().unwrap().insert(ptx.hash, hash);
-            tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %hash, "safe transaction executed");
+            tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %hash, "safe transaction submitted");
             Ok((
                 json!(hash),
                 json!({
@@ -581,12 +580,15 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
 
 /// Checks the transaction is the Safe's next one. The owners signed a hash with its nonce, and the
 /// Safe checks them against one with its current nonce, so any other fails as GS026.
-async fn check_nonce(d: &Daemon, ptx: &PreparedSafeTx) -> Result<(), String> {
-    if !ptx.deployed {
-        return Ok(());
-    }
-    let Some(on_chain) = account::read(d, ptx.chain_id, ptx.safe).await? else { return Ok(()) };
-    let nonce = U256::from(on_chain.nonce);
+async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<(), String> {
+    let nonce = match account::read(d, ptx.chain_id, ptx.safe).await? {
+        Some(on_chain) => {
+            ptx.deployed = true;
+            U256::from(on_chain.nonce)
+        }
+        None if !ptx.deployed => U256::ZERO,
+        None => return Err(format!("{} is no longer deployed on {}", ptx.label, ptx.chain_name)),
+    };
     match ptx.tx.nonce.cmp(&nonce) {
         std::cmp::Ordering::Less => {
             d.state.lock().unwrap().safe_txs.remove(&ptx.hash);
