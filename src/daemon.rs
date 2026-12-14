@@ -123,8 +123,10 @@ pub struct Daemon {
     pub safe_services: safe::api::Services,
     /// Wakes the Safe queue sync early (a Safe transaction was signed or executed).
     pub safe_refresh: tokio::sync::Notify,
-    /// Safe transactions rejected from the queue, which the sync doesn't offer again.
-    pub safe_dismissed: Mutex<std::collections::HashSet<alloy::primitives::B256>>,
+    /// Safe transactions rejected from the queue, by Safe transaction hash, with who'd signed
+    /// at the time: the sync doesn't offer one again until it's ready to execute or signed by
+    /// someone who hadn't.
+    pub safe_dismissed: Mutex<HashMap<alloy::primitives::B256, std::collections::HashSet<Address>>>,
     /// Transactions that executed Safe transactions approved here, by Safe transaction hash.
     pub safe_executions: Mutex<HashMap<alloy::primitives::B256, alloy::primitives::B256>>,
     /// Keystore accounts that are proposers of a Safe on a chain, and when that was read.
@@ -642,7 +644,7 @@ impl Daemon {
         if let Some((item, Payload::SafeTx(ptx))) = self.queue.get(id)
             && item.kind == crate::queue::Kind::SafeQueued
         {
-            self.safe_dismissed.lock().unwrap().insert(ptx.hash);
+            self.safe_dismissed.lock().unwrap().insert(ptx.hash, ptx.signatures.keys().copied().collect());
         }
         self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected")
     }

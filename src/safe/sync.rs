@@ -119,7 +119,7 @@ async fn sync(d: &Arc<Daemon>) {
                 let can_sign = candidate.signed.len() < threshold as usize
                     && local.iter().any(|o| owners.contains(o) && !candidate.signed.contains(o));
                 let ready = candidate.signed.len() >= threshold as usize && candidate.nonce == nonce;
-                if !(can_sign || ready) || d.safe_dismissed.lock().unwrap().contains(&hash) {
+                if !(can_sign || ready) || still_dismissed(d, hash, &candidate.signed, ready) {
                     continue;
                 }
                 if let Err(err) = offer(d, safe, chain_id, &candidate, source).await {
@@ -142,6 +142,18 @@ async fn sync(d: &Arc<Daemon>) {
 enum Source {
     Service(super::api::MultisigTx),
     Local(multisig::PendingSafeTx),
+}
+
+/// Whether a transaction rejected from the queue stays hidden: it does until it's ready to
+/// execute or signed by an owner who hadn't signed it yet when it was rejected.
+fn still_dismissed(d: &Daemon, hash: B256, signed: &[Address], ready: bool) -> bool {
+    let mut dismissed = d.safe_dismissed.lock().unwrap();
+    let Some(at_dismissal) = dismissed.get(&hash) else { return false };
+    if ready || signed.iter().any(|o| !at_dismissal.contains(o)) {
+        dismissed.remove(&hash);
+        return false;
+    }
+    true
 }
 
 /// A Safe transaction waiting on one chain, from the Transaction Service or held by rahakott.
