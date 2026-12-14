@@ -195,11 +195,17 @@ fn parse_hooks(full: &str, hash: B256) -> Option<(Vec<RawHook>, Vec<RawHook>)> {
         return None;
     }
     let doc: Value = serde_json::from_str(full).ok()?;
-    let hooks = |which: &str| {
-        let hooks = doc.pointer(&format!("/metadata/hooks/{which}")).cloned().unwrap_or_default();
-        serde_json::from_value(hooks).unwrap_or_default()
+    let hooks = match doc.as_object()?.get("metadata") {
+        None | Some(Value::Null) => return Some((vec![], vec![])),
+        Some(metadata) => metadata.as_object()?.get("hooks"),
     };
-    Some((hooks("pre"), hooks("post")))
+    let Some(hooks) = hooks.filter(|h| !h.is_null()) else { return Some((vec![], vec![])) };
+    let hooks = hooks.as_object()?;
+    let read = |which: &str| match hooks.get(which) {
+        None => Some(vec![]),
+        Some(list) => serde_json::from_value(list.clone()).ok(),
+    };
+    Some((read("pre")?, read("post")?))
 }
 
 /// A hook as a call: a permit of the sell token as what it lets whom spend, anything else
@@ -328,7 +334,7 @@ impl CowOrder {
                 ));
             }
         }
-        let known = if hooks.is_some() { "" } else { " (unknown to the CoW API, so its hooks aren't shown)" };
+        let known = if hooks.is_some() { "" } else { " (⚠ couldn't verify or read app data; hooks aren't shown)" };
         rows.push(("  app data".into(), format!("{}{known}", order.appData)));
         rows
     }
@@ -441,6 +447,17 @@ mod tests {
 
     fn susds() -> Asset {
         Asset { address: address!("0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD"), symbol: "sUSDS".into(), decimals: 18 }
+    }
+
+    #[test]
+    fn malformed_hooks_are_not_an_empty_list() {
+        for doc in [
+            r#"{"metadata":{"hooks":{"pre":[{}]}}}"#,
+            r#"{"metadata":{"hooks":{"post":"invalid"}}}"#,
+            r#"{"metadata":{"hooks":[]}}"#,
+        ] {
+            assert!(parse_hooks(doc, keccak256(doc)).is_none());
+        }
     }
 
     #[test]
