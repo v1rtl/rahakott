@@ -670,13 +670,22 @@ async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut Prepare
                 // One transaction: MultiSendCallOnly calls the factory, then the new Safe. It's the
                 // sender of both, so every owner's signature has to be there already.
                 let signatures = exec_signatures(ptx, None)?;
+                let multi_send = config.version.deployment().multi_send_call_only;
+                let provider = d.provider(ptx.chain_id).map_err(|e| e.message)?;
+                let code = provider.get_code_at(multi_send).await.map_err(|e| RpcError::from_transport(e).message)?;
+                if code.is_empty() {
+                    return Err(format!("MultiSendCallOnly isn't deployed at {multi_send} on {}", ptx.chain_name));
+                }
                 let (factory, deploy) = config.deploy_call();
                 let batch = safe_tx::multi_send(&[
                     (CALL, factory, U256::ZERO, deploy),
                     (CALL, ptx.safe, U256::ZERO, ptx.tx.exec_call(signatures)),
                 ]);
-                let hash = send(d, params, from, ptx.chain_id, config.version.deployment().multi_send_call_only, batch).await?;
+                let hash = send(d, params, from, ptx.chain_id, multi_send, batch).await?;
                 d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
+                if account::read(d, ptx.chain_id, ptx.safe).await?.is_none() {
+                    return Err(format!("couldn't confirm deployment of {} in {hash}", ptx.label));
+                }
                 return Ok(hash);
             }
             Deployer::Createx { deployer } => {

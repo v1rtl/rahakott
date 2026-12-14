@@ -226,6 +226,8 @@ impl Daemon {
         let mut needed: Vec<(&str, Address)> = deployment.contracts().to_vec();
         if matches!(config.deployer, Deployer::Createx { .. }) {
             needed[0] = ("CreateX", CREATEX);
+        } else {
+            needed.push(("MultiSendCallOnly", deployment.multi_send_call_only));
         }
         let codes = join_all(needed.iter().map(|(_, a)| provider.get_code_at(*a).into_future())).await;
         let mut missing = vec![];
