@@ -5,7 +5,11 @@
 //! Service and the dapp waits until enough owners have signed there. A Safe that isn't deployed
 //! yet signs with ERC-6492, which tells verifiers how to deploy it first.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use alloy::{
     dyn_abi::TypedData,
@@ -54,6 +58,9 @@ pub struct PreparedSafeMessage {
     pub message: Value,
     pub signatures: BTreeMap<Address, Bytes>,
     pub proposed: bool,
+    /// Local signatures still to upload, including any from a failed approval.
+    unshared: BTreeSet<Address>,
+    waiting: bool,
 }
 
 impl PreparedSafeMessage {
@@ -114,6 +121,8 @@ pub async fn prepare(d: &Daemon, safe: Address, chain_id: u64, data_hash: B256, 
         message,
         signatures: BTreeMap::new(),
         proposed: false,
+        unshared: BTreeSet::new(),
+        waiting: false,
     };
     prepared.hash = prepared.safe_message().eip712_signing_hash(&domain(chain_id, safe));
     if deployed
@@ -129,6 +138,19 @@ pub async fn prepare(d: &Daemon, safe: Address, chain_id: u64, data_hash: B256, 
 type Approval = Result<(Value, Value), (ControlError, Option<Payload>)>;
 
 pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut pm: PreparedSafeMessage) -> Approval {
+    let keep = |p: &PreparedSafeMessage| Some(Payload::SafeMessage(Box::new(p.clone())));
+    let err = |message: String, p: &PreparedSafeMessage| (ControlError::new(message), keep(p));
+    // A previous upload may have reached the service even if its response didn't reach us.
+    if !params.dry_run && !pm.unshared.is_empty() && pm.deployed
+        && let Some(service) = d.safe_services.tx_service(pm.chain_id)
+        && let Ok(status) = message_status(&service, pm.hash).await
+    {
+        pm.proposed = true;
+        for (owner, signature) in status.signatures(&pm) {
+            pm.signatures.insert(owner, signature);
+            pm.unshared.remove(&owner);
+        }
+    }
     let signers = match &params.signers {
         Some(signers) => signers.clone(),
         None => default_signers(d, &pm.owners, &pm.signatures, pm.threshold),
@@ -136,8 +158,6 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut pm: PreparedSa
     if params.dry_run {
         return Ok((Value::Null, preview(d, &pm, &signers)));
     }
-    let keep = |p: &PreparedSafeMessage| Some(Payload::SafeMessage(Box::new(p.clone())));
-    let err = |message: String, p: &PreparedSafeMessage| (ControlError::new(message), keep(p));
     let mut signed = vec![];
     for owner in signers {
         if !pm.owners.contains(&owner) {
@@ -159,6 +179,7 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut pm: PreparedSa
             return Err(err(format!("{owner}'s signature doesn't recover to it"), &pm));
         }
         pm.signatures.insert(owner, signature);
+        pm.unshared.insert(owner);
         signed.push(owner);
     }
 
@@ -174,21 +195,22 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut pm: PreparedSa
             &pm,
         ));
     };
-    for owner in &signed {
+    while let Some(&owner) = pm.unshared.first() {
         let result = if pm.proposed {
-            service.confirm_message(pm.hash, &pm.signatures[owner]).await
+            service.confirm_message(pm.hash, &pm.signatures[&owner]).await
         } else {
-            service.propose_message(pm.safe, &pm.message, &pm.signatures[owner]).await
+            service.propose_message(pm.safe, &pm.message, &pm.signatures[&owner]).await
         };
         if let Err(e) = result {
             return Err(err(format!("signed, but the Safe Transaction Service refused it: {e}"), &pm));
         }
         pm.proposed = true;
+        pm.unshared.remove(&owner);
     }
-    let id = params.id;
-    let d2 = d.clone();
-    let waiting = pm.clone();
-    tokio::spawn(async move { wait_for_owners(d2, id, waiting).await });
+    if !pm.waiting {
+        pm.waiting = true;
+        tokio::spawn(wait_for_owners(d.clone(), params.id, pm.clone()));
+    }
     let missing = pm.threshold as usize - pm.signatures.len();
     Err((
         ControlError {
