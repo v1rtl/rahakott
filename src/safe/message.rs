@@ -269,11 +269,7 @@ struct MessageStatus {
 impl MessageStatus {
     /// The valid owner signatures.
     fn signatures(&self, pm: &PreparedSafeMessage) -> BTreeMap<Address, Bytes> {
-        self.confirmations
-            .iter()
-            .filter_map(|c| Some((c.owner, c.signature.clone()?)))
-            .filter(|(owner, signature)| pm.owners.contains(owner) && safe_tx::signer(pm.hash, signature) == Some(*owner))
-            .collect()
+        safe_tx::confirmations(pm.hash, &pm.owners, &self.confirmations)
     }
 }
 

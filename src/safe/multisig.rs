@@ -136,9 +136,9 @@ pub async fn enqueue(
 pub async fn from_queued(d: &Daemon, safe: Address, chain_id: u64, queued: &MultisigTx) -> Result<PreparedSafeTx, RpcError> {
     let account = d.safe(safe).ok_or_else(|| RpcError::invalid_params(format!("{safe} isn't a known Safe")))?;
     let (owners, threshold, _, deployed) = state_on(d, &account, safe, chain_id).await?;
-    let signatures = queued.confirmations.iter().filter_map(|c| Some((c.owner, c.signature.clone()?))).collect();
-    let origin = "safe".to_owned();
-    finish(d, &account, safe, chain_id, queued.safe_tx(), (owners, threshold, deployed), signatures, true, &origin).await
+    let tx = queued.safe_tx();
+    let signatures = safe_tx::confirmations(tx.hash(chain_id, safe), &owners, &queued.confirmations);
+    finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), signatures, true, "safe").await
 }
 
 /// Prepares a transaction rahakott holds the signatures of.
@@ -250,18 +250,14 @@ async fn finish(
         && let Ok(known) = service.transaction(hash).await
     {
         proposed = true;
-        for c in known.confirmations {
-            if let Some(signature) = c.signature {
-                signatures.entry(c.owner).or_insert(signature);
-            }
-        }
+        signatures.extend(safe_tx::confirmations(hash, &owners, &known.confirmations));
     }
     if let Some(pending) = d.state.lock().unwrap().safe_txs.get(&hash) {
         for (owner, signature) in &pending.signatures {
             signatures.entry(*owner).or_insert(signature.clone());
         }
     }
-    signatures.retain(|owner, signature| owners.contains(owner) && safe_tx::signer(hash, signature) == Some(*owner));
+    signatures.retain(|owner, signature| safe_tx::valid_signature(hash, &owners, *owner, signature));
 
     let simulation = simulate(d, safe, chain_id, &tx, &owners, deployed).await;
     let mut view = inspect::describe(d, &provider, chain_id, &tx, Some(threshold), Some(&owners)).await;

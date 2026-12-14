@@ -4,7 +4,7 @@
 //! `safe_queue` lists every waiting transaction, signable here or not.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -17,7 +17,7 @@ use super::{
     account::{self, ChainState, SafeAccount},
     inspect::{self, SafeSignature},
     multisig::{self, PreparedSafeTx},
-    tx::SafeTx,
+    tx::{self as safe_tx, SafeTx},
 };
 use crate::{
     daemon::{ControlError, Daemon},
@@ -40,7 +40,7 @@ pub async fn track(d: Arc<Daemon>) {
 struct Candidate {
     hash: B256,
     nonce: U256,
-    signed: Vec<Address>,
+    signed: BTreeSet<Address>,
 }
 
 async fn sync(d: &Arc<Daemon>) {
@@ -48,10 +48,6 @@ async fn sync(d: &Arc<Daemon>) {
     let mut live: HashSet<B256> = HashSet::new();
     let mut unknown: HashSet<(Address, u64)> = HashSet::new();
     for (safe, account) in d.safes() {
-        let local: Vec<Address> = {
-            let keyring = d.keyring.lock().unwrap();
-            account.owners.iter().copied().filter(|o| keyring.contains(*o)).collect()
-        };
         for (&chain_id, &state) in &account.chains {
             let on_chain = match account::read(d, chain_id, safe).await {
                 Ok(on_chain) => on_chain,
@@ -96,35 +92,37 @@ async fn sync(d: &Arc<Daemon>) {
             };
 
             let mut candidates: BTreeMap<B256, (Candidate, Source)> = BTreeMap::new();
-            for t in &queued {
-                let signed = t.confirmations.iter().map(|c| c.owner).collect();
-                candidates.insert(t.safe_tx_hash, (Candidate { hash: t.safe_tx_hash, nonce: t.nonce, signed }, Source::Service(t.clone())));
+            for t in queued {
+                let hash = t.safe_tx().hash(chain_id, safe);
+                let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
+                candidates.insert(hash, (Candidate { hash, nonce: t.nonce, signed }, Source::Service(t)));
             }
             for p in pending {
                 let hash = p.tx.hash(chain_id, safe);
+                let signed = local_signatures(&p, hash, &owners);
                 match candidates.get_mut(&hash) {
-                    Some((c, _)) => {
-                        let more: Vec<Address> = p.signatures.keys().copied().filter(|o| !c.signed.contains(o)).collect();
-                        c.signed.extend(more);
-                    }
+                    Some((c, _)) => c.signed.extend(signed),
                     None => {
-                        let signed = p.signatures.keys().copied().collect();
                         candidates.insert(hash, (Candidate { hash, nonce: p.tx.nonce, signed }, Source::Local(p)));
                     }
                 }
             }
 
+            let local: Vec<Address> = {
+                let keyring = d.keyring.lock().unwrap();
+                owners.iter().copied().filter(|o| keyring.contains(*o)).collect()
+            };
             for (hash, (candidate, source)) in candidates {
-                live.insert(hash);
                 if execution_pending(d, chain_id, hash).await {
                     continue;
                 }
                 let can_sign = candidate.signed.len() < threshold as usize
-                    && local.iter().any(|o| owners.contains(o) && !candidate.signed.contains(o));
+                    && local.iter().any(|o| !candidate.signed.contains(o));
                 let ready = candidate.signed.len() >= threshold as usize && candidate.nonce == nonce;
                 if !(can_sign || ready) || still_dismissed(d, hash, &candidate.signed, ready) {
                     continue;
                 }
+                live.insert(hash);
                 if let Err(err) = offer(d, safe, chain_id, &candidate, source).await {
                     tracing::debug!(%safe, chain_id, %hash, error = err.message, "safe transaction not queued");
                 }
@@ -163,6 +161,10 @@ async fn execution_pending(d: &Daemon, chain_id: u64, hash: B256) -> bool {
     submissions.contains_key(&hash)
 }
 
+fn local_signatures(p: &multisig::PendingSafeTx, hash: B256, owners: &[Address]) -> BTreeSet<Address> {
+    p.signatures.iter().filter_map(|(&owner, sig)| safe_tx::valid_signature(hash, owners, owner, sig).then_some(owner)).collect()
+}
+
 enum Source {
     Service(super::api::MultisigTx),
     Local(multisig::PendingSafeTx),
@@ -170,7 +172,7 @@ enum Source {
 
 /// Whether a transaction rejected from the queue stays hidden: it does until it's ready to
 /// execute or signed by an owner who hadn't signed it yet when it was rejected.
-fn still_dismissed(d: &Daemon, hash: B256, signed: &[Address], ready: bool) -> bool {
+fn still_dismissed(d: &Daemon, hash: B256, signed: &BTreeSet<Address>, ready: bool) -> bool {
     let mut dismissed = d.safe_dismissed.lock().unwrap();
     let Some(at_dismissal) = dismissed.get(&hash) else { return false };
     if ready || signed.iter().any(|o| !at_dismissal.contains(o)) {
@@ -183,7 +185,7 @@ fn still_dismissed(d: &Daemon, hash: B256, signed: &[Address], ready: bool) -> b
 /// A Safe transaction waiting on one chain, from the Transaction Service or held by rahakott.
 struct Waiting {
     tx: SafeTx,
-    signed: Vec<Address>,
+    signed: BTreeSet<Address>,
     proposed: bool,
     held: bool,
     /// The hash the Transaction Service gave, when it isn't the one the fields hash to.
@@ -235,7 +237,7 @@ impl Daemon {
                     for t in txs {
                         let tx = t.safe_tx();
                         let hash = tx.hash(chain_id, safe);
-                        let signed = t.confirmations.iter().map(|c| c.owner).collect();
+                        let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
                         let claimed = (hash != t.safe_tx_hash).then_some(t.safe_tx_hash);
                         waiting.insert(hash, Waiting { tx, signed, proposed: true, held: false, claimed });
                     }
@@ -256,17 +258,13 @@ impl Daemon {
             let hash = p.tx.hash(chain_id, safe);
             let entry = waiting.entry(hash).or_insert_with(|| Waiting {
                 tx: p.tx.clone(),
-                signed: vec![],
+                signed: BTreeSet::new(),
                 proposed: false,
                 held: true,
                 claimed: None,
             });
             entry.held = true;
-            for owner in p.signatures.keys() {
-                if !entry.signed.contains(owner) {
-                    entry.signed.push(*owner);
-                }
-            }
+            entry.signed.extend(local_signatures(&p, hash, &owners));
         }
 
         let queued = self.queue.list();
@@ -347,9 +345,17 @@ async fn offer(d: &Arc<Daemon>, safe: Address, chain_id: u64, candidate: &Candid
         matches!(i.kind, Kind::SafeQueued | Kind::SafeTx) && i.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok()) == Some(hash)
     });
     if let Some(item) = &existing {
-        let count = item.data["signatures"].as_object().map_or(0, |s| s.len());
-        if item.kind == Kind::SafeTx || count >= candidate.signed.len() {
+        if item.kind == Kind::SafeTx {
             return Ok(());
+        }
+        if let Some((_, Payload::SafeTx(tx))) = d.queue.get(item.id) {
+            if tx.signatures.keys().eq(candidate.signed.iter()) {
+                return Ok(());
+            }
+            // A partial local snapshot mustn't replace confirmations during a service outage.
+            if tx.proposed && matches!(source, Source::Local(_)) {
+                return Ok(());
+            }
         }
     }
     let prepared: PreparedSafeTx = match source {

@@ -112,6 +112,19 @@ pub fn signer(hash: B256, signature: &[u8]) -> Option<Address> {
     }
 }
 
+/// Only count signatures we can verify locally. A contract or approved-hash
+/// header names an owner but doesn't prove that the owner signed.
+pub fn valid_signature(hash: B256, owners: &[Address], owner: Address, signature: &Bytes) -> bool {
+    owners.contains(&owner) && matches!(signature.get(64), Some(27 | 28 | 31 | 32)) && signer(hash, signature) == Some(owner)
+}
+
+pub fn confirmations(hash: B256, owners: &[Address], entries: &[super::api::Confirmation]) -> BTreeMap<Address, Bytes> {
+    entries.iter().filter_map(|c| {
+        let signature = c.signature.as_ref()?;
+        valid_signature(hash, owners, c.owner, signature).then(|| (c.owner, signature.clone()))
+    }).collect()
+}
+
 /// MultiSend's packed encoding of calls: per call, operation (1 byte), to (20), value (32), data
 /// length (32), data.
 pub fn multi_send(calls: &[(u8, Address, U256, Bytes)]) -> Bytes {
@@ -148,6 +161,24 @@ mod tests {
         let confirmation = &queued.confirmations[0];
         assert_eq!(signer(hash, confirmation.signature.as_ref().unwrap()), Some(confirmation.owner));
         assert_eq!(queued.safe, address!("0x8888888888888888888888888888888888888888"));
+    }
+
+    #[test]
+    fn confirmations_require_distinct_current_owners_and_valid_signatures() {
+        use crate::safe::api::{Confirmation, MultisigTx};
+        let queued: MultisigTx = serde_json::from_str(include_str!("testdata/optimism-queued.json")).unwrap();
+        let valid = queued.confirmations[0].clone();
+        let other = Address::repeat_byte(3);
+        let entries = [
+            valid.clone(), valid.clone(),
+            Confirmation { owner: other, signature: valid.signature.clone() },
+            Confirmation { owner: other, signature: None },
+            Confirmation { owner: other, signature: Some(prevalidated(other)) },
+        ];
+        let hash = queued.safe_tx_hash;
+        assert_eq!(confirmations(hash, &[valid.owner, other], &entries).len(), 1);
+        assert!(confirmations(hash, &[other], &entries).is_empty());
+        assert!(confirmations(B256::ZERO, &[valid.owner, other], &entries).is_empty());
     }
 
     #[test]
