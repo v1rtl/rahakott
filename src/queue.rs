@@ -18,6 +18,7 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
 
 use crate::{
     assets::Token, batch::PreparedBatch, config::ChainConfig, rpc::RpcError, safe::{message::PreparedSafeMessage, multisig::PreparedSafeTx}, tx::PreparedTx,
@@ -86,7 +87,19 @@ struct Entry {
     payload: Payload,
     dedupe: Option<String>,
     busy: bool,
+    deadline: Option<Instant>,
     outcome: watch::Sender<Option<Outcome>>,
+}
+
+impl Entry {
+    fn expired(&self) -> bool {
+        !self.busy && self.deadline.is_some_and(|deadline| deadline <= Instant::now())
+    }
+
+    fn notify_expired(&self, events: &broadcast::Sender<QueueEvent>) {
+        let _ = self.outcome.send(Some(Err(RpcError::rejected("Request expired"))));
+        let _ = events.send(QueueEvent::Removed { id: self.item.id, reason: "expired".into() });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,7 +144,7 @@ impl Queue {
     pub fn find_dedupe(self: &Arc<Self>, key: &str) -> Option<Waiter> {
         let entries = self.entries.lock().unwrap();
         let (id, entry) = entries.iter().find(|(_, e)| e.dedupe.as_deref() == Some(key))?;
-        Some(Waiter { queue: self.clone(), id: *id, rx: Some(entry.outcome.subscribe()) })
+        Some(Waiter { queue: self.clone(), id: *id, deadline: entry.deadline, rx: Some(entry.outcome.subscribe()) })
     }
 
     /// Adds an item, or joins a pending one with the same dedupe key.
@@ -162,12 +175,14 @@ impl Queue {
             history: vec![],
         };
         let (tx, rx) = watch::channel(None);
-        let _ = self.events.send(QueueEvent::Added { item: item.clone() });
+        let deadline = (new.kind != Kind::SafeQueued).then(|| Instant::now() + self.timeout);
+        let event = QueueEvent::Added { item: item.clone() };
         self.entries.lock().unwrap().insert(
             id,
-            Entry { item, payload: new.payload, dedupe: new.dedupe, busy: false, outcome: tx },
+            Entry { item, payload: new.payload, dedupe: new.dedupe, busy: false, deadline, outcome: tx },
         );
-        Waiter { queue: self.clone(), id, rx: Some(rx) }
+        let _ = self.events.send(event);
+        Waiter { queue: self.clone(), id, deadline, rx: Some(rx) }
     }
 
     pub fn list(&self) -> Vec<Item> {
@@ -182,6 +197,7 @@ impl Queue {
     /// Claims an item for approval so two approvals can't run at once.
     pub fn claim(&self, id: u64) -> Result<(Item, Payload), String> {
         let mut entries = self.entries.lock().unwrap();
+        self.expire(&mut entries, id);
         let entry = entries.get_mut(&id).ok_or_else(|| format!("no queued request #{id}"))?;
         if entry.busy {
             return Err(format!("request #{id} is already being approved"));
@@ -195,6 +211,11 @@ impl Queue {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get_mut(&id) {
             entry.busy = false;
+            if entry.expired() {
+                entry.notify_expired(&self.events);
+                entries.remove(&id);
+                return;
+            }
             if let Some(payload) = payload {
                 entry.payload = payload;
             }
@@ -213,7 +234,11 @@ impl Queue {
 
     /// Answers everyone waiting on the item and removes it.
     pub fn resolve(&self, id: u64, outcome: Outcome, reason: &str) -> bool {
-        let Some(entry) = self.entries.lock().unwrap().remove(&id) else { return false };
+        let mut entries = self.entries.lock().unwrap();
+        if outcome.is_err() && entries.get(&id).is_some_and(|e| e.busy) {
+            return false;
+        }
+        let Some(entry) = entries.remove(&id) else { return false };
         let _ = entry.outcome.send(Some(outcome));
         let _ = self.events.send(QueueEvent::Removed { id, reason: reason.into() });
         true
@@ -231,16 +256,22 @@ impl Queue {
         self.entries.lock().unwrap().keys().copied().collect()
     }
 
-    /// Expires items nobody is waiting on any more (see `outlives_caller`).
-    fn prune_expired(&self) {
-        let now = now_secs();
-        let expired: Vec<u64> = {
-            let entries = self.entries.lock().unwrap();
-            entries.iter().filter(|(_, e)| !e.busy && e.item.expires_at <= now).map(|(id, _)| *id).collect()
-        };
-        for id in expired {
-            self.resolve(id, Err(RpcError::rejected("Request expired")), "expired");
+    /// A claim owns the outcome until approval succeeds or releases the item.
+    fn expire(&self, entries: &mut BTreeMap<u64, Entry>, id: u64) {
+        if let Some(entry) = entries.get(&id) && entry.expired() {
+            entry.notify_expired(&self.events);
+            entries.remove(&id);
         }
+    }
+
+    fn prune_expired(&self) {
+        self.entries.lock().unwrap().retain(|_, entry| {
+            if entry.expired() {
+                entry.notify_expired(&self.events);
+                return false;
+            }
+            true
+        });
     }
 
     fn abandon(&self, id: u64) {
@@ -262,29 +293,26 @@ impl Queue {
 pub struct Waiter {
     queue: Arc<Queue>,
     pub id: u64,
+    deadline: Option<Instant>,
     rx: Option<watch::Receiver<Option<Outcome>>>,
 }
 
 impl Waiter {
     pub async fn wait(mut self) -> Outcome {
         // The receiver stays in `self` so that `Drop` sees it released if this future is cancelled.
-        let timeout = self.queue.timeout;
         let rx = self.rx.as_mut().unwrap();
-        let result = tokio::time::timeout(timeout, async {
+        let outcome = async {
             rx.wait_for(|o| o.is_some()).await.map(|o| o.clone().unwrap())
-        })
-        .await;
-        match result {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => Err(RpcError::rejected("Request was dropped")),
-            Err(_) => {
-                self.rx = None;
-                if self.queue.resolve(self.id, Err(RpcError::rejected("Request expired")), "expired") {
-                    tracing::info!(id = self.id, "queued request expired");
-                }
-                Err(RpcError::rejected("Request expired"))
+                .unwrap_or_else(|_| Err(RpcError::rejected("Request was dropped")))
+        };
+        tokio::pin!(outcome);
+        if let Some(deadline) = self.deadline {
+            match tokio::time::timeout_at(deadline, &mut outcome).await {
+                Ok(result) => return result,
+                Err(_) => self.queue.expire(&mut self.queue.entries.lock().unwrap(), self.id),
             }
         }
+        outcome.await
     }
 }
 
@@ -331,6 +359,27 @@ mod tests {
         let queue = Queue::new(Duration::from_secs(60));
         drop(queue.push(item(Kind::Access, "a"), String::new(), None));
         assert!(queue.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn claimed_request_survives_timeout_until_approval_finishes() {
+        for success in [true, false] {
+            let queue = Queue::new(Duration::from_millis(20));
+            let waiter = queue.push(item(Kind::Access, "a"), String::new(), None);
+            let id = waiter.id;
+            queue.claim(id).unwrap();
+            let mut result = tokio::spawn(waiter.wait());
+            assert!(tokio::time::timeout(Duration::from_millis(40), &mut result).await.is_err());
+            assert_eq!(queue.list().len(), 1);
+            if success {
+                assert!(queue.resolve(id, Ok(Value::Bool(true)), "approved"));
+                assert_eq!(result.await.unwrap().unwrap(), Value::Bool(true));
+            } else {
+                queue.release(id, None, None);
+                assert_eq!(result.await.unwrap().unwrap_err().message, "Request expired");
+            }
+            assert!(queue.list().is_empty());
+        }
     }
 
     #[test]

@@ -646,12 +646,16 @@ impl Daemon {
     // ---- queue ----
 
     pub fn reject(&self, id: u64) -> bool {
-        if let Some((item, Payload::SafeTx(ptx))) = self.queue.get(id)
+        let queued = self.queue.get(id);
+        if !self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected") {
+            return false;
+        }
+        if let Some((item, Payload::SafeTx(ptx))) = queued
             && item.kind == crate::queue::Kind::SafeQueued
         {
             self.safe_dismissed.lock().unwrap().insert(ptx.hash, ptx.signatures.keys().copied().collect());
         }
-        self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected")
+        true
     }
 
     pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {

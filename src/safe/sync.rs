@@ -332,8 +332,10 @@ async fn offer(d: &Arc<Daemon>, safe: Address, chain_id: u64, candidate: &Candid
         Source::Service(t) => multisig::from_queued(d, safe, chain_id, &t).await?,
         Source::Local(p) => multisig::from_pending(d, &p).await?,
     };
-    if let Some(item) = existing {
-        d.queue.resolve(item.id, Err(RpcError::rejected("replaced by a newer copy")), "updated");
+    if let Some(item) = existing
+        && !d.queue.resolve(item.id, Err(RpcError::rejected("replaced by a newer copy")), "updated")
+    {
+        return Ok(());
     }
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
