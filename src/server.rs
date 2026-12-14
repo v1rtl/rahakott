@@ -16,7 +16,10 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{broadcast::error::RecvError, mpsc},
+    task::JoinSet,
+};
 use tower_http::cors::CorsLayer;
 
 use crate::{
@@ -96,7 +99,12 @@ async fn connection(d: Arc<Daemon>, socket: WebSocket, origin: Option<String>, e
         let conn = conn.clone();
         let mut events = d.events.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                };
                 for msg in rpc::notifications(&d, &conn, &event) {
                     let _ = conn.out.send(msg);
                 }
