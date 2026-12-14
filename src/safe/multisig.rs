@@ -540,6 +540,9 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
             }),
         ));
     };
+    if let Err(e) = check_nonce(d, &ptx).await {
+        return Err(err(e, &ptx));
+    }
     let result = match executor {
         Executor::Account(from) => execute_from(d, params, &mut ptx, from).await,
         Executor::Relay => execute_relay(d, &mut ptx).await,
@@ -563,6 +566,27 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
             ))
         }
         Err(e) => Err(err(e, &ptx)),
+    }
+}
+
+/// Checks the transaction is the Safe's next one. The owners signed a hash with its nonce, and the
+/// Safe checks them against one with its current nonce, so any other fails as GS026.
+async fn check_nonce(d: &Daemon, ptx: &PreparedSafeTx) -> Result<(), String> {
+    if !ptx.deployed {
+        return Ok(());
+    }
+    let Some(on_chain) = account::read(d, ptx.chain_id, ptx.safe).await? else { return Ok(()) };
+    let nonce = U256::from(on_chain.nonce);
+    match ptx.tx.nonce.cmp(&nonce) {
+        std::cmp::Ordering::Less => {
+            d.state.lock().unwrap().safe_txs.remove(&ptx.hash);
+            d.save_state();
+            Err(format!("{} is already at nonce {nonce}, so nonce {} was executed or replaced", ptx.label, ptx.tx.nonce))
+        }
+        std::cmp::Ordering::Greater => {
+            Err(format!("{} is at nonce {nonce}; the transactions before nonce {} have to execute first", ptx.label, ptx.tx.nonce))
+        }
+        std::cmp::Ordering::Equal => Ok(()),
     }
 }
 
