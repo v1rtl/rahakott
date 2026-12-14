@@ -51,16 +51,14 @@ impl VerifiedContract {
     }
 }
 
-/// A source's answer: the contract and its implementation address if it's a proxy, `Ok(None)` if
-/// it isn't verified there, or `Err` if the source couldn't be asked (not cached).
-type Fetched = Result<Option<(VerifiedContract, Option<Address>)>, ()>;
-type Lookup = Option<Arc<VerifiedContract>>;
+/// The contract and its implementation address if it's a proxy.
+type Fetched = Option<(VerifiedContract, Option<Address>)>;
 
 pub struct Verified {
     sourcify: Option<Sourcify>,
     etherscan: Option<Etherscan>,
-    /// (chain, address) -> contract, or `None` if no source has it verified.
-    contracts: tokio::sync::Mutex<HashMap<(u64, Address), Lookup>>,
+    /// Cache only hits: a contract or its implementation may be verified between requests.
+    contracts: tokio::sync::Mutex<HashMap<(u64, Address), Arc<VerifiedContract>>>,
 }
 
 impl Verified {
@@ -72,40 +70,27 @@ impl Verified {
     pub async fn contract(&self, chain_id: u64, address: Address) -> Option<Arc<VerifiedContract>> {
         let mut contracts = self.contracts.lock().await;
         if let Some(hit) = contracts.get(&(chain_id, address)) {
-            return hit.clone();
+            return Some(hit.clone());
         }
-        let Ok(found) = self.fetch(chain_id, address).await else { return None };
-        let contract = match found {
-            Some((mut contract, Some(implementation))) if implementation != address => {
-                if let Ok(Some((imp, _))) = self.fetch(chain_id, implementation).await {
-                    contract.implementation = Some((implementation, Arc::new(imp)));
-                }
-                Some(Arc::new(contract))
-            }
-            Some((contract, _)) => Some(Arc::new(contract)),
-            None => None,
-        };
+        let (mut contract, implementation) = self.fetch(chain_id, address).await?;
+        if let Some(implementation) = implementation.filter(|&imp| imp != address) {
+            let Some((imp, _)) = self.fetch(chain_id, implementation).await else {
+                return Some(Arc::new(contract));
+            };
+            contract.implementation = Some((implementation, Arc::new(imp)));
+        }
+        let contract = Arc::new(contract);
         contracts.insert((chain_id, address), contract.clone());
-        contract
+        Some(contract)
     }
 
     async fn fetch(&self, chain_id: u64, address: Address) -> Fetched {
-        let mut failed = false;
-        if let Some(sourcify) = &self.sourcify {
-            match sourcify.fetch(chain_id, address).await {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                Err(()) => failed = true,
-            }
+        if let Some(sourcify) = &self.sourcify
+            && let Some(found) = sourcify.fetch(chain_id, address).await
+        {
+            return Some(found);
         }
-        if let Some(etherscan) = &self.etherscan {
-            match etherscan.fetch(chain_id, address).await {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                Err(()) => failed = true,
-            }
-        }
-        if failed { Err(()) } else { Ok(None) }
+        self.etherscan.as_ref()?.fetch(chain_id, address).await
     }
 }
 
@@ -161,24 +146,28 @@ impl Sourcify {
             .query(&[("fields", "abi,compilation,proxyResolution")])
             .send()
             .await
-            .map_err(|err| tracing::warn!(%address, %err, "Sourcify lookup failed"))?;
+            .inspect_err(|err| tracing::warn!(%address, %err, "Sourcify lookup failed"))
+            .ok()?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            return None;
         }
         let contract: SourcifyContract = response
             .error_for_status()
-            .map_err(|err| tracing::warn!(%address, %err, "Sourcify lookup failed"))?
+            .inspect_err(|err| tracing::warn!(%address, %err, "Sourcify lookup failed"))
+            .ok()?
             .json()
             .await
-            .map_err(|err| tracing::warn!(%address, %err, "unexpected Sourcify response"))?;
-        let (Some(_), Some(abi)) = (contract.matched, contract.abi) else { return Ok(None) };
+            .inspect_err(|err| tracing::warn!(%address, %err, "unexpected Sourcify response"))
+            .ok()?;
+        contract.matched?;
+        let abi = contract.abi?;
         let name = contract.compilation.map(|c| c.name).unwrap_or_else(|| "unnamed contract".into());
         let implementation = contract
             .proxy_resolution
             .filter(|p| p.is_proxy)
             .and_then(|p| p.implementations.into_iter().next())
             .map(|i| i.address);
-        Ok(Some((VerifiedContract { name, abi, implementation: None }, implementation)))
+        Some((VerifiedContract { name, abi, implementation: None }, implementation))
     }
 }
 
@@ -224,19 +213,19 @@ impl Etherscan {
     }
 
     async fn fetch(&self, chain_id: u64, address: Address) -> Fetched {
-        let Some(client) = self.client(chain_id) else { return Ok(None) };
+        let client = self.client(chain_id)?;
         match client.contract_source_code(address).await {
             Ok(meta) => {
-                let Some(item) = meta.items.into_iter().next() else { return Ok(None) };
-                let Ok(abi) = item.abi() else { return Ok(None) };
+                let item = meta.items.into_iter().next()?;
+                let abi = item.abi().ok()?;
                 let implementation = if item.proxy == 0 { None } else { item.implementation };
                 let contract = VerifiedContract { name: item.contract_name, abi, implementation: None };
-                Ok(Some((contract, implementation)))
+                Some((contract, implementation))
             }
-            Err(EtherscanError::ContractCodeNotVerified(_)) => Ok(None),
+            Err(EtherscanError::ContractCodeNotVerified(_)) => None,
             Err(err) => {
                 tracing::warn!(%address, %err, "Etherscan lookup failed");
-                Err(())
+                None
             }
         }
     }
@@ -247,6 +236,7 @@ mod tests {
     use super::*;
     use axum::{Router, extract::Query, routing::get};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const TOKEN: &str = "0x1111111111111111111111111111111111111111";
     const PROXY: &str = "0x2222222222222222222222222222222222222222";
@@ -298,7 +288,9 @@ mod tests {
 
     /// A stand-in for Sourcify's v2 `contract` endpoint: the token (under another name, to tell
     /// the sources apart), and a proxy of its own pointing at it.
-    async fn mock_sourcify() -> String {
+    async fn mock_sourcify() -> (Sourcify, Arc<AtomicBool>) {
+        let published = Arc::new(AtomicBool::new(true));
+        let token_verified = published.clone();
         let abi = json!([
             { "type": "function", "name": "transfer", "stateMutability": "nonpayable",
               "inputs": [{ "name": "recipient", "type": "address" }, { "name": "value", "type": "uint256" }],
@@ -308,10 +300,11 @@ mod tests {
             "/v2/contract/{chain}/{address}",
             get(move |axum::extract::Path((_chain, address)): axum::extract::Path<(u64, String)>| {
                 let abi = abi.clone();
+                let verified = token_verified.load(Ordering::Relaxed);
                 async move {
                     let body = match address.to_lowercase().as_str() {
-                        TOKEN => json!({ "match": "exact_match", "abi": abi, "compilation": { "name": "SourcifyToken" },
-                                         "proxyResolution": { "isProxy": false, "implementations": [] } }),
+                        TOKEN if verified => json!({ "match": "exact_match", "abi": abi, "compilation": { "name": "SourcifyToken" },
+                                                     "proxyResolution": { "isProxy": false, "implementations": [] } }),
                         SOURCIFY_PROXY => json!({ "match": "match", "abi": [], "compilation": { "name": "Proxy" },
                                                   "proxyResolution": { "isProxy": true, "implementations": [{ "address": TOKEN, "name": "SourcifyToken" }] } }),
                         _ => return (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({ "match": null }))),
@@ -323,11 +316,28 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
+        (Sourcify::new(&url), published)
     }
 
     fn transfer() -> Selector {
         Function::parse("transfer(address,uint256)").unwrap().selector()
+    }
+
+    #[tokio::test]
+    async fn picks_up_verification_after_a_miss() {
+        let (sourcify, published) = mock_sourcify().await;
+        let verified = Verified::new(Some(sourcify), None);
+        let address = TOKEN.parse().unwrap();
+        let proxy = SOURCIFY_PROXY.parse().unwrap();
+        published.store(false, Ordering::Relaxed);
+        assert!(verified.contract(1, address).await.is_none());
+        assert!(verified.contract(1, proxy).await.unwrap().function(transfer()).is_none());
+
+        published.store(true, Ordering::Relaxed);
+        let token = verified.contract(1, address).await.unwrap();
+        assert_eq!(token.name, "SourcifyToken");
+        assert!(verified.contract(1, proxy).await.unwrap().function(transfer()).is_some());
+        assert!(Arc::ptr_eq(&token, &verified.contract(1, address).await.unwrap()));
     }
 
     #[tokio::test]
@@ -348,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_sourcify_proxies() {
-        let sourcify = Sourcify::new(&mock_sourcify().await);
+        let (sourcify, _) = mock_sourcify().await;
         let verified = Verified::new(Some(sourcify), None);
         let proxy = verified.contract(1, SOURCIFY_PROXY.parse().unwrap()).await.unwrap();
         let (function, defined_in) = proxy.function(transfer()).unwrap();
@@ -358,7 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn prefers_sourcify_and_falls_back_to_etherscan() {
-        let sourcify = Sourcify::new(&mock_sourcify().await);
+        let (sourcify, _) = mock_sourcify().await;
         let etherscan = Etherscan::new("test".into(), None, Some(mock_etherscan().await));
         let verified = Verified::new(Some(sourcify), Some(etherscan));
         // Sourcify doesn't know this proxy, so it comes from Etherscan; its implementation is on
