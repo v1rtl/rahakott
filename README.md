@@ -4,13 +4,14 @@ An Ethereum CLI wallet with local key storage and human-readable transaction pre
 
 ## Features
 
-- Frame Companion support via `rahakott daemon`, with interactive approvals in `rahakott queue`.
-- In-place access to Foundry and Frame keystores with `rahakott accounts` and `rahakott unlock`.
-- Ledger hardware wallet support with `rahakott ledger`.
-- Safe multisig integration via `rahakott safe`. Manage proposers through the Safe Transaction Service API with `rahakott safe proposer`.
-- Decoded calls, simulation results and detailed previews for CoW Protocol and Privacy Pools with `rahakott queue show`.
-- Local calldata decoding with Foundry's signature cache (`offline = true` in `config.toml`).
-- Cross-chain address screening for prior activity with `rahakott screen`.
+- A system-wide wallet daemon for dapps, the Frame Companion browser extension, `cast` and other JSON-RPC clients (`rahakott daemon`).
+- Interactively approve or reject connections, transactions and message signing requests with `rahakott queue`.
+- Use Foundry and Frame keystores in place (`rahakott accounts`, `rahakott unlock`).
+- Ledger hardware wallet support (`rahakott ledger`).
+- Safe multisig integration via `rahakott safe`, including proposer management through the Safe Transaction Service API (`rahakott safe proposer`).
+- Inspect decoded calls, simulation results and detailed CoW Protocol and Privacy Pools previews (`rahakott queue show`).
+- Decode calldata locally using Foundry's signature cache (`offline = true` in `config.toml`).
+- Screen addresses for prior activity across chains (`rahakott screen`).
 
 ## Install
 
