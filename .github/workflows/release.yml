@@ -1,0 +1,95 @@
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check release version
+        run: |
+          version=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Expected tag v$version, got $TAG"
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [[ "$TARGET" == *-musl ]]; then
+            sudo apt-get install -y musl-tools linux-libc-dev
+            # libusb needs Linux headers after musl's own headers.
+            echo "TARGET_CC=musl-gcc" >> "$GITHUB_ENV"
+            echo "TARGET_CFLAGS=-idirafter /usr/include -idirafter /usr/include/$(gcc -dumpmachine)" >> "$GITHUB_ENV"
+            echo "LIBUDEV_NO_PKG_CONFIG=1" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y libudev-dev
+          fi
+
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        # Use the bundled libusb so the binary doesn't depend on a runner's Homebrew installation.
+        run: |
+          env LIBUSB_1.0_NO_PKG_CONFIG=1 cargo +stable build --release --locked --target "$TARGET" --bin rahakott
+          "target/$TARGET/release/rahakott" --version
+
+      - name: Package
+        id: package
+        run: |
+          name="rahakott-$TAG-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/rahakott" README.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "archive=$name.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.archive }}
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
