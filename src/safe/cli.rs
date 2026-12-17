@@ -1085,7 +1085,7 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
     }
 
     let mut passwords = serde_json::Map::new();
-    let mut ledger = false;
+    let mut ledger_accounts = 0;
     let mut needs: Vec<Address> = signers.clone();
     if let Some(from) = execute.as_deref().and_then(|e| e.parse::<Address>().ok())
         && !needs.contains(&from)
@@ -1097,13 +1097,17 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
         if info.is_some_and(|i| i["needsPassword"].as_bool().unwrap_or(false)) {
             passwords.insert(address.to_string(), json!(cli::password(&format!("Password for {address}"))?));
         }
-        ledger |= info.is_some_and(|i| i["ledger"].as_bool().unwrap_or(false));
-    }
-    if ledger {
-        eprintln!("confirm on your Ledger…");
+        if info.is_some_and(|i| i["ledger"].as_bool().unwrap_or(false)) {
+            ledger_accounts += 1;
+        }
     }
     if execute.as_deref() == Some("relay") {
-        eprintln!("waiting for Safe's relay…");
+        eprintln!("execution method: Safe's relay");
+    }
+    match ledger_accounts {
+        0 => {}
+        1 => eprintln!("confirm on your Ledger…"),
+        n => eprintln!("confirm on your Ledger for each of the {n} selected accounts…"),
     }
     let params = json!({
         "id": id,
