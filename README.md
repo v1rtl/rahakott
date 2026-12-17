@@ -1,6 +1,6 @@
 # 👛 rahakott
 
-A privacy- and security-focused Ethereum wallet for the terminal.
+Ethereum in your terminal. Keep your keys local. See what you sign.
 
 ## Features
 
