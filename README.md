@@ -9,7 +9,8 @@ A privacy- and security-focused Ethereum wallet for the terminal.
 - Review decoded calls and simulation results before signing.
 - Decode calldata locally with Foundry's signature cache (`offline = true`).
 - Screen addresses for prior activity across chains before using them.
-- Manage Safe multisigs and review CoW orders and Privacy Pools withdrawals.
+- Manage Safe multisigs.
+- Preview decoded transaction details for CoW Protocol and Privacy Pools.
 
 ## Install
 
