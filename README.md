@@ -1,6 +1,6 @@
 # 👛 rahakott
 
-Ethereum in your terminal. Keep your keys local. See what you sign.
+An Ethereum CLI wallet with local key storage and human-readable transaction previews.
 
 ## Features
 
