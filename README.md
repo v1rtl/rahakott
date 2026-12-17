@@ -1,6 +1,15 @@
-# rahakott
+# 👛 rahakott
 
-An Ethereum wallet for the terminal. It works with Frame Companion, reads Foundry and Frame keystores in place, and supports Ledger and Safe accounts.
+A privacy- and security-focused Ethereum wallet for the terminal.
+
+## Features
+
+- Connect dapps through Frame Companion and approve requests in the terminal.
+- Read Foundry and Frame keystores in place, or sign on a Ledger.
+- Review decoded calls and simulation results before signing.
+- Decode calldata locally with Foundry's signature cache (`offline = true`).
+- Screen addresses for prior activity across chains before using them.
+- Manage Safe multisigs and review CoW orders and Privacy Pools withdrawals.
 
 ## Install
 
