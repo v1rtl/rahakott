@@ -452,7 +452,7 @@ mod tests {
             "function setText(bytes32 node, string key, string value)",
         ])
         .unwrap();
-        let contract = VerifiedContract { name: "PublicResolver".into(), abi, implementation: None };
+        let contract = VerifiedContract { name: Some("PublicResolver".into()), abi, implementation: None };
         let set_text = &contract.abi.function("setText").unwrap()[0];
         let node = alloy::primitives::B256::repeat_byte(1);
         let item = |key: &str, value: &str| {

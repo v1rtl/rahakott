@@ -164,7 +164,7 @@ async fn safe_call(
     if data.len() < 4 {
         return SafeCall { operation, to, value, data, view: CallView::default() };
     }
-    let contract = d.verified.contract(chain_id, to).await;
+    let contract = d.verified.contract(provider, chain_id, to).await;
     let view = if operation == DELEGATECALL {
         // The code runs as the Safe, so what it does to `to` (a token transfer, a deposit) isn't
         // what happens; only the function is read.

@@ -12,7 +12,8 @@ use std::{
 
 use alloy::{
     json_abi::{Error, Function, JsonAbi},
-    primitives::{Address, Selector},
+    primitives::{Address, Selector, U256, uint},
+    providers::{DynProvider, Provider},
 };
 use alloy_chains::Chain;
 use foundry_block_explorers::{Client, errors::EtherscanError};
@@ -20,9 +21,13 @@ use serde::Deserialize;
 
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Debug)]
+// keccak256("eip1967.proxy.implementation") - 1, shared by UUPS and transparent proxies.
+const IMPLEMENTATION_SLOT: U256 = uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
+
+#[derive(Debug, Clone)]
 pub struct VerifiedContract {
-    pub name: String,
+    /// Absent when only the implementation could be verified.
+    pub name: Option<String>,
     pub abi: JsonAbi,
     /// The implementation, when this is a proxy.
     pub implementation: Option<(Address, Arc<VerifiedContract>)>,
@@ -35,9 +40,12 @@ impl VerifiedContract {
         if let Some((_, implementation)) = &self.implementation
             && let Some(found) = implementation.function(selector)
         {
-            return Some(found);
+            return Some(match &self.name {
+                Some(_) => found,
+                None => (found.0, format!("❓ unverified proxy → {}", found.1)),
+            });
         }
-        let label = format!("{} ✅", self.name);
+        let label = format!("{} ✅", self.name.as_ref()?);
         self.abi.functions().find(|f| f.selector() == selector).map(|f| (f, label))
     }
 
@@ -53,12 +61,13 @@ impl VerifiedContract {
 
 /// The contract and its implementation address if it's a proxy.
 type Fetched = Option<(VerifiedContract, Option<Address>)>;
+type Metadata = (Arc<VerifiedContract>, Option<Address>);
 
 pub struct Verified {
     sourcify: Option<Sourcify>,
     etherscan: Option<Etherscan>,
     /// Cache only hits: a contract or its implementation may be verified between requests.
-    contracts: tokio::sync::Mutex<HashMap<(u64, Address), Arc<VerifiedContract>>>,
+    contracts: tokio::sync::Mutex<HashMap<(u64, Address), Metadata>>,
 }
 
 impl Verified {
@@ -67,19 +76,50 @@ impl Verified {
     }
 
     /// The verified contract at `address`, if any source has one.
-    pub async fn contract(&self, chain_id: u64, address: Address) -> Option<Arc<VerifiedContract>> {
+    pub async fn contract(
+        &self,
+        provider: &DynProvider,
+        chain_id: u64,
+        address: Address,
+    ) -> Option<Arc<VerifiedContract>> {
+        if self.sourcify.is_none() && self.etherscan.is_none() {
+            return None;
+        }
+        let (mut contract, hint) = self.metadata(chain_id, address).await.unzip();
+        let hint = hint.flatten();
+        // Safe's singleton occupies slot zero. Never interpret ordinary contracts' slot zero
+        // (often an owner or balance) as an implementation.
+        let slot = match &contract {
+            Some(c) if matches!(c.name.as_deref(), Some("SafeProxy" | "GnosisSafeProxy")) => U256::ZERO,
+            Some(c) if c.abi.fallback.is_none() && !c.abi.functions.is_empty() && hint.is_none() => return contract,
+            _ => IMPLEMENTATION_SLOT,
+        };
+        let implementation = match provider.get_storage_at(address, slot).await {
+            Ok(word) if !word.is_zero() => {
+                let target = Address::from_word(word.into());
+                (word.bit_len() <= 160).then_some(target)
+            }
+            _ => hint,
+        };
+        if let Some(target) = implementation.filter(|&a| !a.is_zero() && a != address)
+            && let Some((imp, _)) = self.metadata(chain_id, target).await
+        {
+            let proxy = contract.get_or_insert_with(|| {
+                Arc::new(VerifiedContract { name: None, abi: JsonAbi::default(), implementation: None })
+            });
+            Arc::make_mut(proxy).implementation = Some((target, imp));
+        }
+        contract
+    }
+
+    // Cache source metadata, never the result of reading upgradeable storage.
+    async fn metadata(&self, chain_id: u64, address: Address) -> Option<Metadata> {
         let mut contracts = self.contracts.lock().await;
         if let Some(hit) = contracts.get(&(chain_id, address)) {
             return Some(hit.clone());
         }
-        let (mut contract, implementation) = self.fetch(chain_id, address).await?;
-        if let Some(implementation) = implementation.filter(|&imp| imp != address) {
-            let Some((imp, _)) = self.fetch(chain_id, implementation).await else {
-                return Some(Arc::new(contract));
-            };
-            contract.implementation = Some((implementation, Arc::new(imp)));
-        }
-        let contract = Arc::new(contract);
+        let (contract, implementation) = self.fetch(chain_id, address).await?;
+        let contract = (Arc::new(contract), implementation);
         contracts.insert((chain_id, address), contract.clone());
         Some(contract)
     }
@@ -167,7 +207,7 @@ impl Sourcify {
             .filter(|p| p.is_proxy)
             .and_then(|p| p.implementations.into_iter().next())
             .map(|i| i.address);
-        Some((VerifiedContract { name, abi, implementation: None }, implementation))
+        Some((VerifiedContract { name: Some(name), abi, implementation: None }, implementation))
     }
 }
 
@@ -219,7 +259,7 @@ impl Etherscan {
                 let item = meta.items.into_iter().next()?;
                 let abi = item.abi().ok()?;
                 let implementation = if item.proxy == 0 { None } else { item.implementation };
-                let contract = VerifiedContract { name: item.contract_name, abi, implementation: None };
+                let contract = VerifiedContract { name: Some(item.contract_name), abi, implementation: None };
                 Some((contract, implementation))
             }
             Err(EtherscanError::ContractCodeNotVerified(_)) => None,
@@ -240,6 +280,33 @@ mod tests {
 
     const TOKEN: &str = "0x1111111111111111111111111111111111111111";
     const PROXY: &str = "0x2222222222222222222222222222222222222222";
+    const SAFE: &str = "0x5555555555555555555555555555555555555555";
+    const UUPS: &str = "0x6666666666666666666666666666666666666666";
+    const UNKNOWN: &str = "0x7777777777777777777777777777777777777777";
+
+    async fn mock_rpc() -> (DynProvider, Arc<AtomicBool>) {
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let flag = upgraded.clone();
+        let app = Router::new().route("/", axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+            let upgraded = flag.load(Ordering::Relaxed);
+            async move {
+                assert_eq!(req["method"], "eth_getStorageAt");
+                let address = req["params"][0].as_str().unwrap();
+                let slot: U256 = serde_json::from_value(req["params"][1].clone()).unwrap();
+                let target = match address {
+                    SAFE if slot == U256::ZERO => TOKEN,
+                    UUPS | SOURCIFY_PROXY if slot == IMPLEMENTATION_SLOT && upgraded => SAFE,
+                    UUPS | UNKNOWN if slot == IMPLEMENTATION_SLOT => TOKEN,
+                    _ => "0x0000000000000000000000000000000000000000",
+                };
+                axum::Json(json!({"jsonrpc":"2.0", "id":req["id"], "result":target.parse::<Address>().unwrap().into_word()}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (alloy::providers::ProviderBuilder::new().connect_http(url.parse().unwrap()).erased(), upgraded)
+    }
 
     /// A stand-in for Etherscan's `getsourcecode`: a verified token, and a proxy pointing at it.
     async fn mock_etherscan() -> String {
@@ -303,6 +370,9 @@ mod tests {
                 let verified = token_verified.load(Ordering::Relaxed);
                 async move {
                     let body = match address.to_lowercase().as_str() {
+                        SAFE | UUPS => json!({ "match": "match", "abi": [{"type":"fallback","stateMutability":"payable"}],
+                            "compilation": {"name": if address == SAFE { "SafeProxy" } else { "ERC1967Proxy" }},
+                            "proxyResolution": {"isProxy": false, "implementations": []} }),
                         TOKEN if verified => json!({ "match": "exact_match", "abi": abi, "compilation": { "name": "SourcifyToken" },
                                                      "proxyResolution": { "isProxy": false, "implementations": [] } }),
                         SOURCIFY_PROXY => json!({ "match": "match", "abi": [], "compilation": { "name": "Proxy" },
@@ -324,43 +394,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolves_missed_proxies_and_tracks_upgrades_over_explorer_hints() {
+        let (provider, upgraded) = mock_rpc().await;
+        let (sourcify, _) = mock_sourcify().await;
+        let verified = Verified::new(Some(sourcify), None);
+        for address in [SAFE, UUPS, SOURCIFY_PROXY] {
+            let proxy = verified.contract(&provider, 1, address.parse().unwrap()).await.unwrap();
+            assert_eq!(proxy.function(transfer()).unwrap().1, "SourcifyToken ✅");
+        }
+        let unknown = verified.contract(&provider, 1, UNKNOWN.parse().unwrap()).await.unwrap();
+        assert_eq!(unknown.function(transfer()).unwrap().1, "❓ unverified proxy → SourcifyToken ✅");
+        upgraded.store(true, Ordering::Relaxed);
+        for address in [UUPS, SOURCIFY_PROXY] {
+            let proxy = verified.contract(&provider, 1, address.parse().unwrap()).await.unwrap();
+            assert_eq!(proxy.implementation.as_ref().unwrap().0, SAFE.parse::<Address>().unwrap());
+            assert!(proxy.function(transfer()).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn picks_up_verification_after_a_miss() {
+        let (provider, _) = mock_rpc().await;
         let (sourcify, published) = mock_sourcify().await;
         let verified = Verified::new(Some(sourcify), None);
         let address = TOKEN.parse().unwrap();
         let proxy = SOURCIFY_PROXY.parse().unwrap();
         published.store(false, Ordering::Relaxed);
-        assert!(verified.contract(1, address).await.is_none());
-        assert!(verified.contract(1, proxy).await.unwrap().function(transfer()).is_none());
+        assert!(verified.contract(&provider, 1, address).await.is_none());
+        assert!(verified.contract(&provider, 1, proxy).await.unwrap().function(transfer()).is_none());
 
         published.store(true, Ordering::Relaxed);
-        let token = verified.contract(1, address).await.unwrap();
-        assert_eq!(token.name, "SourcifyToken");
-        assert!(verified.contract(1, proxy).await.unwrap().function(transfer()).is_some());
-        assert!(Arc::ptr_eq(&token, &verified.contract(1, address).await.unwrap()));
+        let token = verified.contract(&provider, 1, address).await.unwrap();
+        assert_eq!(token.name.as_deref(), Some("SourcifyToken"));
+        assert!(verified.contract(&provider, 1, proxy).await.unwrap().function(transfer()).is_some());
+        assert!(Arc::ptr_eq(&token, &verified.contract(&provider, 1, address).await.unwrap()));
     }
 
     #[tokio::test]
     async fn follows_etherscan_proxies_to_named_functions() {
+        let (provider, _) = mock_rpc().await;
         let url = mock_etherscan().await;
         let verified = Verified::new(None, Some(Etherscan::new("test".into(), None, Some(url))));
 
-        let proxy = verified.contract(1, PROXY.parse().unwrap()).await.unwrap();
-        assert_eq!(proxy.name, "TransparentProxy");
+        let proxy = verified.contract(&provider, 1, PROXY.parse().unwrap()).await.unwrap();
+        assert_eq!(proxy.name.as_deref(), Some("TransparentProxy"));
         let (function, defined_in) = proxy.function(transfer()).unwrap();
         assert_eq!(defined_in, "Token ✅");
         assert_eq!(function.inputs[1].name, "amount");
         assert!(proxy.error(Error::parse("InsufficientBalance(uint256)").unwrap().selector()).is_some());
 
         let unverified = "0x3333333333333333333333333333333333333333".parse().unwrap();
-        assert!(verified.contract(1, unverified).await.is_none());
+        assert!(verified.contract(&provider, 1, unverified).await.is_none());
     }
 
     #[tokio::test]
     async fn resolves_sourcify_proxies() {
+        let (provider, _) = mock_rpc().await;
         let (sourcify, _) = mock_sourcify().await;
         let verified = Verified::new(Some(sourcify), None);
-        let proxy = verified.contract(1, SOURCIFY_PROXY.parse().unwrap()).await.unwrap();
+        let proxy = verified.contract(&provider, 1, SOURCIFY_PROXY.parse().unwrap()).await.unwrap();
         let (function, defined_in) = proxy.function(transfer()).unwrap();
         assert_eq!(defined_in, "SourcifyToken ✅");
         assert_eq!(function.inputs[0].name, "recipient");
@@ -368,13 +460,14 @@ mod tests {
 
     #[tokio::test]
     async fn prefers_sourcify_and_falls_back_to_etherscan() {
+        let (provider, _) = mock_rpc().await;
         let (sourcify, _) = mock_sourcify().await;
         let etherscan = Etherscan::new("test".into(), None, Some(mock_etherscan().await));
         let verified = Verified::new(Some(sourcify), Some(etherscan));
         // Sourcify doesn't know this proxy, so it comes from Etherscan; its implementation is on
         // Sourcify, which wins.
-        let proxy = verified.contract(1, PROXY.parse().unwrap()).await.unwrap();
-        assert_eq!(proxy.name, "TransparentProxy");
+        let proxy = verified.contract(&provider, 1, PROXY.parse().unwrap()).await.unwrap();
+        assert_eq!(proxy.name.as_deref(), Some("TransparentProxy"));
         let (_, defined_in) = proxy.function(transfer()).unwrap();
         assert_eq!(defined_in, "SourcifyToken ✅");
     }
