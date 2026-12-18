@@ -348,7 +348,7 @@ pub async fn prepare(
     fill_fees(provider, &mut req).await?;
 
     let verified = match req.to {
-        Some(TxKind::Call(to)) => verified_db.contract(chain_id, to).await,
+        Some(TxKind::Call(to)) => verified_db.contract(provider, chain_id, to).await,
         _ => None,
     };
     let mut simulation = None;

@@ -215,7 +215,7 @@ pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<
         )));
     }
     for call in &mut calls {
-        let contract = d.verified.contract(chain_id, call.to).await;
+        let contract = d.verified.contract(&provider, chain_id, call.to).await;
         call.view = tx::inspect_call(d, &provider, chain_id, call.to, call.value, &call.data, contract.as_deref()).await;
     }
 

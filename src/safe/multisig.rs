@@ -294,7 +294,7 @@ async fn finish(
 /// only gets the call run on its own.
 async fn simulate(d: &Daemon, safe: Address, chain_id: u64, tx: &SafeTx, owners: &[Address], deployed: bool) -> Option<String> {
     let provider = d.provider(chain_id).ok()?;
-    let contract = d.verified.contract(chain_id, tx.to).await;
+    let contract = d.verified.contract(&provider, chain_id, tx.to).await;
     let inner = TransactionRequest::default().from(safe).to(tx.to).value(tx.value).input(tx.data.clone().into());
     let inner_failure = async || match provider.call(inner.clone()).await {
         Err(err) => Some(tx::describe_failure(&d.sigs, contract.as_deref(), &err).await),
