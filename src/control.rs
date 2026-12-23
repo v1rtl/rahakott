@@ -93,24 +93,15 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             }
         }
         let res = if req.method == "screen" && req.params["progress"] == true {
-            // `{"progress": …}` lines go out while the screen runs, then the response.
             let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
-            let screening = screen_account(&d, &req.params, screen::Reporter::new(sender));
-            tokio::pin!(screening);
-            let res = loop {
-                tokio::select! {
-                    res = &mut screening => break res,
-                    Some(event) = progress.recv() => {
-                        write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
-                    }
-                }
-            };
-            while let Ok(event) = progress.try_recv() {
-                write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
-            }
-            res
+            let request = screen_account(&d, &req.params, screen::Reporter::new(sender));
+            with_progress(&mut write, &mut progress, request).await?
+        } else if req.method == "safe_deploy" && req.params["progress"] == true {
+            let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+            let request = call(&d, req, Some(sender));
+            with_progress(&mut write, &mut progress, request).await?
         } else {
-            call(&d, req).await
+            call(&d, req, None).await
         };
         let res = match res {
             Ok(result) => Response { result: Some(result), error: None },
@@ -119,6 +110,27 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
     }
     Ok(())
+}
+
+/// Send progress lines before the final response, including events queued just as the request finished.
+async fn with_progress<T: Serialize, R>(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    progress: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+    request: impl Future<Output = R>,
+) -> Result<R> {
+    tokio::pin!(request);
+    let res = loop {
+        tokio::select! {
+            res = &mut request => break res,
+            Some(event) = progress.recv() => {
+                write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
+            }
+        }
+    };
+    while let Ok(event) = progress.try_recv() {
+        write.write_all(format!("{}\n", json!({ "progress": event })).as_bytes()).await?;
+    }
+    Ok(res)
 }
 
 async fn screen_account(d: &Arc<Daemon>, params: &Value, report: screen::Reporter) -> Result<Value, ControlError> {
@@ -138,7 +150,7 @@ fn param<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, ControlError
     serde_json::from_value(params.clone()).map_err(|e| ControlError::new(format!("invalid params: {e}")))
 }
 
-async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
+async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc::UnboundedSender<String>>) -> Result<Value, ControlError> {
     #[derive(Deserialize)]
     struct Target {
         target: String,
@@ -410,7 +422,11 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             }
             let Deploy { target, chain, from, relay } = param(p)?;
             let chain_id = d.resolve_chain(&chain)?;
-            d.safe_deploy(&target, chain_id, from, relay).await
+            d.safe_deploy(&target, chain_id, from, relay, |message| {
+                if let Some(sender) = &progress {
+                    let _ = sender.send(message);
+                }
+            }).await
         }
         "safe_send" => {
             #[derive(Deserialize)]

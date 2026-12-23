@@ -352,7 +352,14 @@ impl Daemon {
 
     /// Deploys a Safe on one chain. Paid by `from`, the deployment is an ordinary transaction in
     /// the queue, approved like any other; relayed, Safe pays and this waits for it to land.
-    pub async fn safe_deploy(self: &Arc<Self>, target: &str, chain_id: u64, from: Option<Address>, relay: bool) -> Result<Value, ControlError> {
+    pub async fn safe_deploy(
+        self: &Arc<Self>,
+        target: &str,
+        chain_id: u64,
+        from: Option<Address>,
+        relay: bool,
+        progress: impl Fn(String),
+    ) -> Result<Value, ControlError> {
         let (address, safe) = self.resolve_safe(target)?;
         let config = safe.config.clone().ok_or_else(|| {
             ControlError::new(format!("{} was imported, so rahakott doesn't know its setup to deploy it", safe.label(address)))
@@ -375,11 +382,45 @@ impl Daemon {
                 }));
             }
             let relay = self.safe_services.relay(chain_id).ok_or_else(|| ControlError::new("Safe's services are off"))?;
+            progress(format!("submitting deployment of {address} to Safe's relay…"));
             let task = relay.relay(to, &data, config.version.as_str(), None).await?;
+            progress(format!("relay task {task} submitted · checking for contract code on {}…", self.chain_label(chain_id)));
             tracing::info!(%address, chain_id, task, "safe creation relayed");
-            let hash = relay.wait(&task).await?;
-            self.watch_deployment(address, chain_id, hash).await;
-            return Ok(json!({ "address": address, "chainId": chain_id, "hash": hash, "relayed": true }));
+            // The relay can keep reporting pending after the factory has deployed the Safe.
+            let provider = self.provider(chain_id)?;
+            let included = relay.wait(&task);
+            tokio::pin!(included);
+            let mut hash = None;
+            let mut failure = None;
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    result = &mut included, if hash.is_none() => match result {
+                        Ok(tx) => {
+                            progress(format!("relay reported transaction {tx}"));
+                            hash = Some(tx);
+                        }
+                        Err(err) => failure = Some(err),
+                    },
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                match provider.get_code_at(address).await {
+                    Ok(code) if !code.is_empty() => {
+                        self.mark_deployed(address, chain_id);
+                        return Ok(json!({ "address": address, "chainId": chain_id, "hash": hash, "relayed": true, "task": task }));
+                    }
+                    Ok(_) => progress(format!("{}s · no contract code at {address} yet", start.elapsed().as_secs())),
+                    Err(err) => progress(format!("{}s · deployment check failed: {err}", start.elapsed().as_secs())),
+                }
+                if let Some(err) = failure {
+                    return Err(ControlError::new(err));
+                }
+                if start.elapsed() >= Duration::from_secs(180) {
+                    return Err(ControlError::new(format!(
+                        "couldn't confirm deployment for relay task {task} within three minutes; check `rahakott safe show {address}` before retrying"
+                    )));
+                }
+            }
         }
         let from = from.or(config.required_sender()).ok_or_else(|| ControlError::new("pass the account that pays for the deployment"))?;
         if let Some(required) = config.required_sender()
