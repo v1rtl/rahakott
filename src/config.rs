@@ -78,7 +78,7 @@ pub struct ChainOverride {
 /// chain Safe supports is here.
 const BUILTIN_CHAINS: &[(u64, &str, &str, &str, &str)] = &[
     (1, "Ethereum", "ETH", "https://ethereum-rpc.publicnode.com", "https://etherscan.io"),
-    (10, "Optimism", "ETH", "https://mainnet.optimism.io", "https://optimistic.etherscan.io"),
+    (10, "Optimism", "ETH", "https://optimism-rpc.publicnode.com", "https://optimistic.etherscan.io"),
     (50, "XDC", "XDC", "https://erpc.xinfin.network", "https://xdcscan.com"),
     (56, "BNB", "BNB", "https://bsc-dataseed.bnbchain.org", "https://bscscan.com"),
     (100, "Gnosis", "XDAI", "https://rpc.gnosischain.com", "https://gnosisscan.io"),
