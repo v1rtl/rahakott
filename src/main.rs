@@ -97,12 +97,24 @@ enum Command {
     LedgerHelper,
     /// Lock a keystore, or every unlocked key.
     Lock { target: Option<String> },
-    /// Select the account dapps see.
+    /// Select the account connected clients see.
     Select { target: String },
-    /// Connect an origin to the selected account. Tools that send no Origin header are `Unknown`.
-    Connect { origin: String },
-    /// Switch the chain an origin is on, by ID or name. Tools that send no Origin header are `Unknown`.
-    Chain { origin: String, chain: String },
+    /// Connect the selected account to local (all clients without an Origin header) or a dapp.
+    Connect {
+        #[arg(value_parser = cli::parse_origin)]
+        origin: Option<String>,
+    },
+    /// List the selected account's connections and their chains.
+    Connections,
+    /// Disconnect local (default) or a dapp from the selected account.
+    Disconnect { origin: Option<String> },
+    /// Switch the chain for local (default) or a dapp, by chain ID or name.
+    #[command(allow_missing_positional = true)]
+    Chain {
+        #[arg(value_parser = cli::parse_origin)]
+        origin: Option<String>,
+        chain: String,
+    },
     /// Manage tracked ERC-20 tokens.
     Tokens {
         #[command(subcommand)]
@@ -190,8 +202,10 @@ async fn main() -> Result<()> {
         Command::LedgerHelper => ledger::helper().await,
         Command::Lock { target } => cli::lock(&paths, target.as_deref()).await,
         Command::Select { target } => cli::select(&paths, &target).await,
-        Command::Connect { origin } => cli::connect(&paths, &origin).await,
-        Command::Chain { origin, chain } => cli::chain(&paths, &origin, &chain).await,
+        Command::Connect { origin } => cli::connect(&paths, origin.as_deref()).await,
+        Command::Connections => cli::connections(&paths).await,
+        Command::Disconnect { origin } => cli::disconnect(&paths, origin.as_deref()).await,
+        Command::Chain { origin, chain } => cli::chain(&paths, origin.as_deref(), &chain).await,
         Command::Queue { command } => {
             cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false })).await
         }

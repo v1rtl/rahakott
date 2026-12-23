@@ -109,9 +109,19 @@ pub fn parse_extension(origin: Option<&str>, identity: Option<&str>) -> Option<E
     None
 }
 
+pub const LOCAL_ORIGIN: &str = "Unknown";
+
+pub fn origin_label(origin: &str) -> &str {
+    match origin {
+        LOCAL_ORIGIN => "local",
+        "local" => "http://local",
+        other => other,
+    }
+}
+
 /// Strips the scheme, as Frame's `parseOrigin` does.
 pub fn parse_origin(origin: Option<&str>) -> String {
-    let Some(origin) = origin else { return "Unknown".into() };
+    let Some(origin) = origin else { return LOCAL_ORIGIN.into() };
     for scheme in ["https://", "http://", "wss://", "ws://"] {
         if let Some(rest) = origin.strip_prefix(scheme) {
             return rest.into();
@@ -241,7 +251,7 @@ async fn ensure_extension(d: &Arc<Daemon>, ext: &Extension) -> Result<(), RpcErr
 }
 
 async fn ensure_access(d: &Arc<Daemon>, origin: &str, method: &str, chain_id: u64) -> Result<(), RpcError> {
-    let denied = || RpcError::rejected(format!("Permission denied, approve {origin} in rahakott to continue"));
+    let denied = || RpcError::rejected(format!("Permission denied, approve {} in rahakott to continue", origin_label(origin)));
     if invalid_origin(origin) {
         return Err(denied());
     }
@@ -310,7 +320,7 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
         "wallet_getEthereumChains" => Ok(chains_json(d)),
         "wallet_getAssets" => {
             let account = d.accounts_for(&ctx.origin).first().copied();
-            let account = account.ok_or_else(|| RpcError::unauthorized(format!("{} is not connected", ctx.origin)))?;
+            let account = account.ok_or_else(|| RpcError::unauthorized(format!("{} is not connected", origin_label(&ctx.origin))))?;
             Ok(assets::fetch(d, account).await)
         }
         "wallet_watchAsset" | "eth_watchAsset" => watch_asset(d, ctx, &params).await,
@@ -327,7 +337,7 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
         "wallet_getCapabilities" => {
             let account = as_address(p.first()).ok_or_else(|| RpcError::invalid_params("missing account"))?;
             if !d.accounts_for(&ctx.origin).contains(&account) {
-                return Err(RpcError::unauthorized(format!("{account} is not connected to {}", ctx.origin)));
+                return Err(RpcError::unauthorized(format!("{account} is not connected to {}", origin_label(&ctx.origin))));
             }
             let chains = match p.get(1).and_then(Value::as_array) {
                 Some(ids) => Some(
@@ -361,7 +371,7 @@ fn check_account(d: &Daemon, ctx: &Ctx, address: Address) -> Result<(), RpcError
     if d.accounts_for(&ctx.origin).contains(&address) {
         Ok(())
     } else {
-        Err(RpcError::unauthorized(format!("{address} is not the selected account for {}", ctx.origin)))
+        Err(RpcError::unauthorized(format!("{address} is not the selected account for {}", origin_label(&ctx.origin))))
     }
 }
 
@@ -878,7 +888,21 @@ mod tests {
 
         assert_eq!(handle(&d, &source, payload.clone()).await.unwrap()["result"], json!([]));
         assert_eq!(d.connect("Unknown").unwrap(), ("Unknown".to_owned(), account));
-        assert_eq!(handle(&d, &source, payload).await.unwrap()["result"], json!([account]));
+        assert_eq!(handle(&d, &source, payload.clone()).await.unwrap()["result"], json!([account]));
+        assert_eq!(origin_label("Unknown"), "local");
+        d.set_origin_chain(LOCAL_ORIGIN, 8453);
+        assert_eq!(d.connections().unwrap(), vec![(LOCAL_ORIGIN.to_owned(), 8453)]);
+        d.connect("http://local").unwrap();
+        d.state.lock().unwrap().selected = Some(Address::repeat_byte(2));
+        assert!(d.connections().unwrap().is_empty());
+        assert!(d.disconnect(LOCAL_ORIGIN).is_err());
+        d.state.lock().unwrap().selected = Some(account);
+        d.disconnect(LOCAL_ORIGIN).unwrap();
+        assert_eq!(handle(&d, &source, payload).await.unwrap()["result"], json!([]));
+        assert_eq!(d.accounts_for("local"), vec![account]);
+        assert_eq!(d.origin_chain(LOCAL_ORIGIN), 8453);
+        d.disconnect(origin_label("local")).unwrap();
+        assert!(d.connections().unwrap().is_empty());
         assert_eq!(d.connect("https://app.uniswap.org").unwrap().0, "app.uniswap.org");
         assert!(d.connect("evil.com/<script>").is_err());
     }
