@@ -34,6 +34,26 @@ rahakott accounts
 rahakott unlock my-keystore
 ```
 
-Connect a dapp through Frame Companion. Run `rahakott queue list` to inspect, approve or reject requests.
+For CLI clients, select an account and connect it:
+
+```sh
+rahakott select my-keystore
+rahakott connect
+rahakott chain ethereum
+rahakott connections
+rahakott disconnect
+```
+
+Omitting the origin is shorthand for `local`. All clients that send no `Origin` header share this connection and chain. Connections are saved per account; switching accounts only exposes the new account if it also has a grant.
+
+Connect a dapp through Frame Companion or specify its origin explicitly:
+
+```sh
+rahakott connect app.example.org
+rahakott chain app.example.org base
+rahakott disconnect app.example.org
+```
+
+Run `rahakott queue list` to inspect, approve or reject requests.
 
 Configuration: `~/.config/rahakott/config.toml`. See `rahakott --help` for all commands.

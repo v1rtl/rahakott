@@ -419,6 +419,31 @@ impl Daemon {
         Ok((origin, account))
     }
 
+    pub fn connections(&self) -> Result<Vec<(String, u64)>, ControlError> {
+        let state = self.state.lock().unwrap();
+        let account = state.selected.ok_or_else(|| ControlError::new("no account selected"))?;
+        Ok(state.permissions.get(&account).into_iter().flat_map(|permissions| permissions.keys())
+            .map(|origin| {
+                let chain = state.origins.get(origin).map_or(self.config.default_chain, |o| o.chain_id);
+                (origin.clone(), chain)
+            })
+            .collect())
+    }
+
+    pub fn disconnect(&self, origin: &str) -> Result<String, ControlError> {
+        let origin = rpc::parse_origin(Some(origin));
+        {
+            let mut state = self.state.lock().unwrap();
+            let account = state.selected.ok_or_else(|| ControlError::new("no account selected"))?;
+            if state.permissions.get_mut(&account).and_then(|p| p.remove(&origin)).is_none() {
+                return Err(ControlError::new(format!("{} is not connected", rpc::origin_label(&origin))));
+            }
+        }
+        self.save_state();
+        self.emit(WalletEvent::AccountsChanged);
+        Ok(origin)
+    }
+
     /// Switches an origin's chain, given by ID or name, without a dapp asking first.
     pub fn switch_chain(&self, origin: &str, chain: &str) -> Result<(String, u64), ControlError> {
         let origin = rpc::parse_origin(Some(origin));

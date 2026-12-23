@@ -244,12 +244,21 @@ async fn call(d: &Arc<Daemon>, req: Request) -> Result<Value, ControlError> {
             let Target { target } = param(p)?;
             Ok(json!(d.select(&target)?))
         }
-        "connect" => {
+        "connections" => {
+            let rows: Vec<_> = d.connections()?.into_iter().map(|(origin, id)| {
+                json!({ "origin": origin, "chainId": id, "chain": d.chain_label(id) })
+            }).collect();
+            Ok(json!(rows))
+        }
+        "connect" | "disconnect" => {
             #[derive(Deserialize)]
             struct Connect {
                 origin: String,
             }
             let Connect { origin } = param(p)?;
+            if req.method == "disconnect" {
+                return Ok(json!({ "origin": d.disconnect(&origin)? }));
+            }
             let (origin, account) = d.connect(&origin)?;
             Ok(json!({ "origin": origin, "account": account }))
         }

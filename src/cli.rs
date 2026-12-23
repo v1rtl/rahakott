@@ -16,6 +16,7 @@ use crate::{
     daemon::ControlError,
     ledger::Derivation,
     queue::{Item, QueueEvent, now_secs},
+    rpc::origin_label,
     screen::{ChainResult, Outcome, Progress, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
     tx::FeeOverrides,
 };
@@ -386,17 +387,62 @@ pub async fn select(paths: &Paths, target: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn connect(paths: &Paths, origin: &str) -> Result<()> {
+pub fn parse_origin(input: &str) -> Result<String, String> {
+    if crate::rpc::parse_origin(Some(input)).parse::<alloy::primitives::Address>().is_ok() {
+        return Err("expected a dapp origin, got an Ethereum address; run `rahakott select <account>` then `rahakott connect`".into());
+    }
+    Ok(input.to_owned())
+}
+
+fn origin_key(origin: Option<&str>) -> &str {
+    match origin {
+        None | Some("local") => crate::rpc::LOCAL_ORIGIN,
+        Some(other) => other,
+    }
+}
+
+pub async fn connect(paths: &Paths, origin: Option<&str>) -> Result<()> {
+    let origin = origin_key(origin);
     let granted = client(paths).await?.call("connect", json!({ "origin": origin })).await.map_err(control)?;
     println!(
         "connected {} to {}",
-        granted["origin"].as_str().unwrap_or_default(),
+        origin_label(granted["origin"].as_str().unwrap_or_default()),
         granted["account"].as_str().unwrap_or_default()
     );
     Ok(())
 }
 
-pub async fn chain(paths: &Paths, origin: &str, chain: &str) -> Result<()> {
+pub async fn disconnect(paths: &Paths, origin: Option<&str>) -> Result<()> {
+    let result = client(paths).await?.call("disconnect", json!({ "origin": origin_key(origin) })).await.map_err(control)?;
+    println!("disconnected {}", origin_label(result["origin"].as_str().unwrap_or_default()));
+    Ok(())
+}
+
+pub async fn connections(paths: &Paths) -> Result<()> {
+    let result = client(paths).await?.call("connections", json!({})).await.map_err(control)?;
+    let rows: Vec<_> = result
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let origin = origin_label(row["origin"].as_str().unwrap_or_default());
+            (origin, row["chain"].as_str().unwrap_or_default())
+        })
+        .collect();
+    if rows.is_empty() {
+        println!("no connections");
+        return Ok(());
+    }
+    let width = rows.iter().map(|(origin, _)| origin.len()).max().unwrap_or_default().max(6);
+    println!("{:<width$}  CHAIN", "ORIGIN");
+    for (origin, chain) in rows {
+        println!("{origin:<width$}  {chain}");
+    }
+    Ok(())
+}
+
+pub async fn chain(paths: &Paths, origin: Option<&str>, chain: &str) -> Result<()> {
+    let origin = origin_key(origin);
     let switched = client(paths)
         .await?
         .call("chain", json!({ "origin": origin, "chain": chain }))
@@ -404,7 +450,7 @@ pub async fn chain(paths: &Paths, origin: &str, chain: &str) -> Result<()> {
         .map_err(control)?;
     println!(
         "switched {} to {}",
-        switched["origin"].as_str().unwrap_or_default(),
+        origin_label(switched["origin"].as_str().unwrap_or_default()),
         switched["chain"].as_str().unwrap_or_default()
     );
     Ok(())
@@ -490,7 +536,9 @@ fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
         bail!("pass a request id when stdin isn't a terminal");
     }
     // dialoguer puts two columns of marker before each item.
-    let labels: Vec<String> = items.iter().map(|i| fit(&format!("#{} {} — {}", i.id, i.origin, i.summary), 2)).collect();
+    let labels: Vec<String> = items.iter()
+        .map(|i| fit(&format!("#{} {} — {}", i.id, origin_label(&i.origin), i.summary), 2))
+        .collect();
     let pick = dialoguer::Select::new().with_prompt(prompt).items(&labels).default(0).interact_opt()?;
     Ok(pick.map(|i| items[i].id))
 }
@@ -655,7 +703,7 @@ fn print_header(item: &Item) {
         "{} {} {}  {}  {}  {}  {}",
         style(format!("#{:<4}", item.id)).bold(),
         style(format!("{kind:<12}")).magenta(),
-        style(&item.origin).bold(),
+        style(origin_label(&item.origin)).bold(),
         style(&item.method).dim(),
         account,
         style(chain).dim(),
@@ -756,6 +804,28 @@ pub fn highlight(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_arguments() {
+        use crate::{Cli, Command, rpc};
+        use clap::Parser;
+
+        for args in [vec!["connect"], vec!["connect", "local"], vec!["disconnect"], vec!["chain", "base"]] {
+            let command = Cli::try_parse_from(std::iter::once("rahakott").chain(args)).unwrap().command;
+            let origin = match command {
+                Command::Connect { origin } | Command::Disconnect { origin } => origin,
+                Command::Chain { origin, chain } if chain == "base" => origin,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(origin_key(origin.as_deref()), rpc::parse_origin(None));
+        }
+        let command = Cli::try_parse_from(["rahakott", "chain", "app.example.org", "base"]).unwrap().command;
+        assert!(matches!(command, Command::Chain { origin: Some(o), chain } if o == "app.example.org" && chain == "base"));
+        let address = alloy::primitives::Address::ZERO.to_string();
+        assert!(Cli::try_parse_from(["rahakott", "connect", &address]).is_err());
+        assert!(Cli::try_parse_from(["rahakott", "disconnect", &address]).is_ok());
+        assert!(Cli::try_parse_from(["rahakott", "chain"]).is_err());
+    }
 
     #[test]
     fn parses_fees() {
