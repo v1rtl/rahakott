@@ -725,11 +725,20 @@ async fn create(c: &mut Client, args: CreateArgs) -> Result<()> {
 /// approved here like any transaction.
 async fn deploy(c: &mut Client, target: &str, chain: &str, from: Option<Address>, relay: bool, yes: bool) -> Result<()> {
     if relay {
-        eprintln!("waiting for Safe's relay…");
+        eprintln!("checking deployment and sponsorship for {target} on {chain}…");
     }
-    let deployed = call(c, "safe_deploy", json!({ "target": target, "chain": chain, "from": from, "relay": relay })).await?;
+    let params = json!({ "target": target, "chain": chain, "from": from, "relay": relay, "progress": relay });
+    let deployed = c.call_with_progress("safe_deploy", params, |event| {
+        if let Some(message) = event.as_str() {
+            eprintln!("{message}");
+        }
+    }).await.map_err(cli::control)?;
     if let Some(hash) = deployed["hash"].as_str() {
         println!("deployed {} on chain {chain}: {}", addr(&deployed["address"]), style(hash).cyan());
+        return Ok(());
+    }
+    if let Some(task) = deployed["task"].as_str() {
+        println!("deployed {} on chain {chain} (confirmed on-chain, relay task {task})", addr(&deployed["address"]));
         return Ok(());
     }
     let id = deployed["id"].as_u64().ok_or_else(|| anyhow::anyhow!("the daemon didn't queue the deployment"))?;
