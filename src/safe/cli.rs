@@ -725,7 +725,7 @@ async fn create(c: &mut Client, args: CreateArgs) -> Result<()> {
 /// approved here like any transaction.
 async fn deploy(c: &mut Client, target: &str, chain: &str, from: Option<Address>, relay: bool, yes: bool) -> Result<()> {
     if relay {
-        eprintln!("checking deployment and sponsorship for {target} on {chain}…");
+        eprintln!("checking whether {target} is deployed on {chain}…");
     }
     let params = json!({ "target": target, "chain": chain, "from": from, "relay": relay, "progress": relay });
     let deployed = c.call_with_progress("safe_deploy", params, |event| {
@@ -733,6 +733,10 @@ async fn deploy(c: &mut Client, target: &str, chain: &str, from: Option<Address>
             eprintln!("{message}");
         }
     }).await.map_err(cli::control)?;
+    if deployed["alreadyDeployed"] == true {
+        println!("{} is already deployed on {chain}", addr(&deployed["address"]));
+        return Ok(());
+    }
     if let Some(hash) = deployed["hash"].as_str() {
         println!("deployed {} on chain {chain}: {}", addr(&deployed["address"]), style(hash).cyan());
         return Ok(());

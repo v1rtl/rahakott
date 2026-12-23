@@ -215,6 +215,19 @@ impl Daemon {
     }
 
     async fn check_chain(&self, config: &SafeConfig, address: Address, chain_id: u64) -> Value {
+        match self.has_safe_code(address, chain_id).await {
+            Ok(true) => json!({ "deployed": true, "sponsored": false }),
+            Ok(false) => self.deployment_requirements(config, chain_id).await,
+            Err(err) => json!({ "problem": err }),
+        }
+    }
+
+    async fn has_safe_code(&self, address: Address, chain_id: u64) -> Result<bool, String> {
+        let provider = self.provider(chain_id).map_err(|e| e.message)?;
+        provider.get_code_at(address).await.map(|code| !code.is_empty()).map_err(|e| RpcError::from_transport(e).message)
+    }
+
+    async fn deployment_requirements(&self, config: &SafeConfig, chain_id: u64) -> Value {
         if UNSUPPORTED_CHAINS.contains(&chain_id) {
             return json!({ "problem": "Safe's contracts aren't at their usual addresses on this chain" });
         }
@@ -241,16 +254,12 @@ impl Daemon {
         if !missing.is_empty() {
             return json!({ "problem": format!("{} not deployed here", missing.join(", ")) });
         }
-        let deployed = match provider.get_code_at(address).await {
-            Ok(code) => !code.is_empty(),
-            Err(e) => return json!({ "problem": RpcError::from_transport(e).message }),
-        };
         // Safe only sponsors creation through its own factory.
         let sponsored = match (config.deployer, self.safe_services.relay(chain_id)) {
             (Deployer::Factory, Some(relay)) => relay.relayer().await.ok().flatten().is_some_and(|r| r.safe_creation_sponsored),
             _ => false,
         };
-        json!({ "deployed": deployed, "sponsored": sponsored })
+        json!({ "deployed": false, "sponsored": sponsored })
     }
 
     /// Records a new Safe, counterfactual on every chain until it's deployed.
@@ -361,17 +370,17 @@ impl Daemon {
         progress: impl Fn(String),
     ) -> Result<Value, ControlError> {
         let (address, safe) = self.resolve_safe(target)?;
+        if self.has_safe_code(address, chain_id).await? {
+            self.mark_deployed(address, chain_id);
+            return Ok(json!({ "address": address, "chainId": chain_id, "alreadyDeployed": true }));
+        }
         let config = safe.config.clone().ok_or_else(|| {
             ControlError::new(format!("{} was imported, so rahakott doesn't know its setup to deploy it", safe.label(address)))
         })?;
-        let plan = self.safe_plan(&config, &[chain_id]).await?;
-        let check = &plan["chains"][0];
+        config.validate().map_err(ControlError::new)?;
+        let check = self.deployment_requirements(&config, chain_id).await;
         if let Some(problem) = check["problem"].as_str() {
             return Err(ControlError::new(format!("can't deploy on {}: {problem}", self.chain_label(chain_id))));
-        }
-        if check["deployed"].as_bool().unwrap_or(false) {
-            self.mark_deployed(address, chain_id);
-            return Err(ControlError::new(format!("{} is already deployed on {}", safe.label(address), self.chain_label(chain_id))));
         }
         let (to, data) = config.deploy_call();
         if relay {
@@ -387,7 +396,6 @@ impl Daemon {
             progress(format!("relay task {task} submitted · checking for contract code on {}…", self.chain_label(chain_id)));
             tracing::info!(%address, chain_id, task, "safe creation relayed");
             // The relay can keep reporting pending after the factory has deployed the Safe.
-            let provider = self.provider(chain_id)?;
             let included = relay.wait(&task);
             tokio::pin!(included);
             let mut hash = None;
@@ -404,8 +412,8 @@ impl Daemon {
                     },
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
-                match provider.get_code_at(address).await {
-                    Ok(code) if !code.is_empty() => {
+                match self.has_safe_code(address, chain_id).await {
+                    Ok(true) => {
                         self.mark_deployed(address, chain_id);
                         return Ok(json!({ "address": address, "chainId": chain_id, "hash": hash, "relayed": true, "task": task }));
                     }
