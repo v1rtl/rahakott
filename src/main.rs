@@ -150,6 +150,12 @@ enum Command {
     },
     /// Work the approval queue. Without a command, alias to `queue list`.
     Queue {
+        /// Only include requests for this account (address, Safe or keystore label, or ENS name).
+        #[arg(long, global = true)]
+        account: Option<String>,
+        /// Only include requests on this chain (name or numeric ID).
+        #[arg(long, global = true)]
+        chain: Option<String>,
         #[command(subcommand)]
         command: Option<cli::QueueCommand>,
     },
@@ -206,8 +212,8 @@ async fn main() -> Result<()> {
         Command::Connections => cli::connections(&paths).await,
         Command::Disconnect { origin } => cli::disconnect(&paths, origin.as_deref()).await,
         Command::Chain { origin, chain } => cli::chain(&paths, origin.as_deref(), &chain).await,
-        Command::Queue { command } => {
-            cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false })).await
+        Command::Queue { command, account, chain } => {
+            cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false }), account, chain).await
         }
         Command::Safe { command } => safe::cli::run(&paths, command).await,
         Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,

@@ -80,6 +80,24 @@ pub struct Item {
     pub history: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueueFilter {
+    pub account: Option<Address>,
+    pub chain_id: Option<u64>,
+}
+
+impl QueueFilter {
+    pub fn is_empty(&self) -> bool {
+        self.account.is_none() && self.chain_id.is_none()
+    }
+
+    pub fn matches(&self, item: &Item) -> bool {
+        self.account.is_none_or(|account| item.account == Some(account))
+            && self.chain_id.is_none_or(|chain| item.chain_id == chain)
+    }
+}
+
 pub type Outcome = Result<Value, RpcError>;
 
 struct Entry {
@@ -252,8 +270,11 @@ impl Queue {
         }).max()
     }
 
-    pub fn ids(&self) -> Vec<u64> {
-        self.entries.lock().unwrap().keys().copied().collect()
+    pub fn ids(&self, filter: QueueFilter) -> Vec<u64> {
+        self.entries.lock().unwrap().values()
+            .filter(|entry| filter.matches(&entry.item))
+            .map(|entry| entry.item.id)
+            .collect()
     }
 
     /// A claim owns the outcome until approval succeeds or releases the item.
@@ -388,7 +409,7 @@ mod tests {
         let first = queue.push(item(Kind::Extension, "ext"), String::new(), None);
         let id = first.id;
         drop(first);
-        assert_eq!(queue.ids(), vec![id]);
+        assert_eq!(queue.ids(QueueFilter::default()), vec![id]);
         assert_eq!(queue.push(item(Kind::Extension, "ext"), String::new(), None).id, id);
 
         let expired = Queue::new(Duration::ZERO);
