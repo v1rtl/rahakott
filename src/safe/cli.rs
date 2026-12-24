@@ -1098,40 +1098,19 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
         }
     }
 
-    let mut passwords = serde_json::Map::new();
-    let mut ledger_accounts = 0;
-    let mut needs: Vec<Address> = signers.clone();
-    if let Some(from) = execute.as_deref().and_then(|e| e.parse::<Address>().ok())
-        && !needs.contains(&from)
-    {
-        needs.push(from);
-    }
-    for address in needs {
-        let info = local_info(address).or_else(|| executors.iter().find(|e| e["address"].as_str().and_then(|s| s.parse().ok()) == Some(address)));
-        if info.is_some_and(|i| i["needsPassword"].as_bool().unwrap_or(false)) {
-            passwords.insert(address.to_string(), json!(cli::password(&format!("Password for {address}"))?));
-        }
-        if info.is_some_and(|i| i["ledger"].as_bool().unwrap_or(false)) {
-            ledger_accounts += 1;
-        }
-    }
     if execute.as_deref() == Some("relay") {
         eprintln!("execution method: Safe's relay");
     }
-    match ledger_accounts {
-        0 => {}
-        1 => eprintln!("confirm on your Ledger…"),
-        n => eprintln!("confirm on your Ledger for each of the {n} selected accounts…"),
-    }
+    let executor = execute.as_deref().filter(|e| *e != "relay").map(str::parse::<Address>).transpose()?;
+    let owners = signers.iter().copied().filter(|a| !signed.contains(a));
     let params = json!({
         "id": id,
         "overrides": overrides,
         "force": args.force,
         "signers": signers,
-        "passwords": passwords,
         "execute": execute,
     });
-    let result = match c.call("queue_approve", params).await {
+    let result = match approve_with_accounts(c, params, owners.chain(executor)).await {
         Ok(result) => result,
         // Signed; the request stays queued until the other owners sign elsewhere.
         Err(e) if e.code == ControlError::PENDING => {
@@ -1217,17 +1196,57 @@ async fn propose(c: &mut Client, id: u64, s: &Value, proposer: Address, args: &A
             return Ok(());
         }
     }
-    let mut passwords = serde_json::Map::new();
-    if info["needsPassword"].as_bool().unwrap_or(false) {
-        passwords.insert(proposer.to_string(), json!(cli::password(&format!("Password for {proposer}"))?));
-    }
-    if info["ledger"].as_bool().unwrap_or(false) {
-        eprintln!("confirm on your Ledger…");
-    }
-    let params = json!({ "id": id, "proposeAs": proposer, "passwords": passwords, "force": args.force });
-    let result = call(c, "queue_approve", params).await?;
+    let params = json!({ "id": id, "proposeAs": proposer, "force": args.force });
+    let result = approve_with_accounts(c, params, [proposer]).await.map_err(cli::control)?;
     println!("proposed as {proposer}; Safe transaction {}", style(result["safeTxHash"].as_str().unwrap_or_default()).cyan());
     Ok(())
+}
+
+/// Check the actual accounts after confirmation. The executor needn't be a Safe owner or
+/// appear in the preview's suggestions, and a key can be locked while reviewing the request.
+async fn approve_with_accounts(c: &mut Client, mut params: Value, addresses: impl IntoIterator<Item = Address>) -> Result<Value, ControlError> {
+    let mut needed = vec![];
+    for address in addresses {
+        if !needed.contains(&address) {
+            needed.push(address);
+        }
+    }
+    if needed.is_empty() {
+        return c.call("queue_approve", params).await;
+    }
+    params["passwords"] = json!({});
+    let mut locked = None;
+    loop {
+        let accounts = c.call("accounts", json!({ "names": false })).await?;
+        let mut ledger_accounts = 0;
+        let mut prompted = false;
+        for &address in &needed {
+            let account = accounts.as_array().into_iter().flatten()
+                .find(|a| a["source"] != "safe" && a["address"].as_str().and_then(|s| s.parse().ok()) == Some(address))
+                .ok_or_else(|| ControlError::new(format!("{address} isn't in any known keystore")))?;
+            if account["source"] == "ledger" {
+                ledger_accounts += 1;
+            } else if account["unlocked"] == false && params["passwords"][address.to_string()].is_null() {
+                let unit = account["unit"].as_str().unwrap_or("keystore");
+                params["passwords"][address.to_string()] = json!(cli::password(&format!("Password for {unit} ({address})"))?);
+                prompted = true;
+            }
+        }
+        // A key may have locked while another password was being entered. Retry only
+        // a lock challenge, and only if we can supply a previously missing password.
+        if let Some(err) = locked && !prompted {
+            return Err(err);
+        }
+        match ledger_accounts {
+            0 => {}
+            1 => eprintln!("confirm on your Ledger…"),
+            n => eprintln!("confirm on your Ledger for each of the {n} selected accounts…"),
+        }
+        match c.call("queue_approve", params.clone()).await {
+            Err(e) if e.code == ControlError::LOCKED => locked = Some(e),
+            result => return result,
+        }
+    }
 }
 
 fn parse_addresses(v: &Value) -> Vec<Address> {

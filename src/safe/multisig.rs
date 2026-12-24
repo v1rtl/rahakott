@@ -7,6 +7,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use alloy::{
+    network::TxSigner,
     primitives::{Address, B256, Bytes, U256},
     providers::Provider,
     rpc::types::{TransactionRequest, state::StateOverridesBuilder},
@@ -27,6 +28,7 @@ use crate::{
     daemon::{ApproveParams, ControlError, Daemon},
     queue::{Kind, NewItem, Payload, Waiter},
     rpc::RpcError,
+    signer::WalletSigner,
     tx,
 };
 
@@ -479,9 +481,22 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         if owners_acting {
             return Err(err("proposing as a proposer doesn't sign as owners or execute".into(), &ptx));
         }
-        return propose(d, params, &ptx, proposer).await.map_err(|e| err(e, &ptx));
+        return propose(d, params, &ptx, proposer).await.map_err(|e| (e, keep(&ptx)));
     }
 
+    // Resolve the payer before collecting or sharing signatures. A missing password must
+    // reach the CLI as LOCKED, and a one-off decrypt covers both deployment and execution.
+    let executor = params.execute.as_deref().map(Executor::parse).transpose().map_err(|e| (e, None))?;
+    let payer = match executor {
+        Some(Executor::Account(from)) => {
+            if !d.keyring.lock().unwrap().contains(from) {
+                return Err((ControlError::new(format!("{from} isn't in any known keystore")), None));
+            }
+            let password = params.passwords.get(&from).cloned().or_else(|| params.password.clone());
+            Some(d.signer(from, password).await.map_err(|e| (e, None))?)
+        }
+        _ => None,
+    };
     let signers = match &params.signers {
         Some(signers) => signers.clone(),
         None => default_signers(d, &ptx.owners, &ptx.signatures, ptx.threshold),
@@ -494,10 +509,12 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         if ptx.signatures.contains_key(&owner) {
             continue;
         }
-        let password = params.passwords.get(&owner).cloned().or_else(|| params.password.clone());
-        let signer = match d.signer(owner, password).await {
-            Ok(signer) => signer,
-            Err(e) => return Err((e, keep(&ptx))),
+        let signer = match &payer {
+            Some(signer) if signer.address() == owner => signer.clone(),
+            _ => {
+                let password = params.passwords.get(&owner).cloned().or_else(|| params.password.clone());
+                d.signer(owner, password).await.map_err(|e| (e, keep(&ptx)))?
+            }
         };
         let signature = match signer.sign_typed_data(&ptx.tx.typed_data(ptx.chain_id, ptx.safe)).await {
             Ok(signature) => Bytes::from(signature.as_bytes().to_vec()),
@@ -514,13 +531,6 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         d.save_state();
     }
 
-    let executor = match params.execute.as_deref() {
-        Some(e) => match Executor::parse(e) {
-            Ok(e) => Some(e),
-            Err(e) => return Err((e, keep(&ptx))),
-        },
-        None => None,
-    };
     let mut notes = vec![];
     if !signed.is_empty()
         && ptx.deployed
@@ -549,9 +559,9 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
     if let Err(e) = check_nonce(d, &mut ptx).await {
         return Err(err(e, &ptx));
     }
-    let result = match executor {
-        Executor::Account(from) => execute_from(d, params, &mut ptx, from).await,
-        Executor::Relay => execute_relay(d, &mut ptx).await,
+    let result = match payer {
+        Some(signer) => execute_from(d, params, &mut ptx, signer).await,
+        None => execute_relay(d, &mut ptx).await,
     };
     match result {
         Ok(hash) => {
@@ -600,16 +610,18 @@ async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<(), String>
 
 /// Proposes the transaction as a proposer: its signature shows the service who sent it, but
 /// isn't an owner's, so every owner still has to sign.
-async fn propose(d: &Daemon, params: &ApproveParams, ptx: &PreparedSafeTx, proposer: Address) -> Result<(Value, Value), String> {
+async fn propose(d: &Daemon, params: &ApproveParams, ptx: &PreparedSafeTx, proposer: Address) -> Result<(Value, Value), ControlError> {
     if !ptx.deployed {
-        return Err(format!("{} isn't deployed on {}, so the Safe Transaction Service can't take proposals for it", ptx.label, ptx.chain_name));
+        return Err(ControlError::new(format!(
+            "{} isn't deployed on {}, so the Safe Transaction Service can't take proposals for it", ptx.label, ptx.chain_name
+        )));
     }
     let service = d.safe_services.tx_service(ptx.chain_id).ok_or_else(|| format!("there's no Safe Transaction Service for {}", ptx.chain_name))?;
     if ptx.proposed {
-        return Err(format!("{} is already proposed", ptx.hash));
+        return Err(ControlError::new(format!("{} is already proposed", ptx.hash)));
     }
     let password = params.passwords.get(&proposer).cloned().or_else(|| params.password.clone());
-    let signer = d.signer(proposer, password).await.map_err(|e| e.message)?;
+    let signer = d.signer(proposer, password).await?;
     let signature = signer.sign_typed_data(&ptx.tx.typed_data(ptx.chain_id, ptx.safe)).await.map_err(|e| format!("signing as {proposer} failed: {e}"))?;
     let signature = Bytes::from(signature.as_bytes().to_vec());
     service.propose(ptx.safe, &ptx.tx, ptx.hash, proposer, &signature, &format!("rahakott ({})", ptx.origin)).await?;
@@ -657,10 +669,8 @@ fn exec_signatures(ptx: &PreparedSafeTx, sender: Option<Address>) -> Result<Byte
     Ok(safe_tx::pack(&signatures))
 }
 
-async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut PreparedSafeTx, from: Address) -> Result<B256, String> {
-    if !d.keyring.lock().unwrap().contains(from) {
-        return Err(format!("{from} isn't in any known keystore"));
-    }
+async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut PreparedSafeTx, signer: WalletSigner) -> Result<B256, String> {
+    let from = signer.address();
     if !ptx.deployed {
         let config = d.safe(ptx.safe).and_then(|s| s.config).ok_or("rahakott doesn't know this Safe's setup to deploy it")?;
         match config.deployer {
@@ -679,7 +689,7 @@ async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut Prepare
                     (CALL, factory, U256::ZERO, deploy),
                     (CALL, ptx.safe, U256::ZERO, ptx.tx.exec_call(signatures)),
                 ]);
-                let hash = send(d, params, from, ptx.chain_id, multi_send, batch).await?;
+                let hash = send(d, params, signer, ptx.chain_id, multi_send, batch).await?;
                 d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
                 if account::read(d, ptx.chain_id, ptx.safe).await?.is_none() {
                     return Err(format!("couldn't confirm deployment of {} in {hash}", ptx.label));
@@ -692,7 +702,7 @@ async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut Prepare
                 }
                 exec_signatures(ptx, Some(from))?;
                 let (to, data) = config.deploy_call();
-                let hash = send(d, params, from, ptx.chain_id, to, data).await?;
+                let hash = send(d, params, signer.clone(), ptx.chain_id, to, data).await?;
                 d.watch_deployment(ptx.safe, ptx.chain_id, hash).await;
                 if account::read(d, ptx.chain_id, ptx.safe).await.ok().flatten().is_none() {
                     return Err(format!("the deployment {hash} didn't create the Safe"));
@@ -702,11 +712,12 @@ async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut Prepare
         }
     }
     let signatures = exec_signatures(ptx, Some(from))?;
-    send(d, params, from, ptx.chain_id, ptx.safe, ptx.tx.exec_call(signatures)).await
+    send(d, params, signer, ptx.chain_id, ptx.safe, ptx.tx.exec_call(signatures)).await
 }
 
 /// Prepares, signs and sends a transaction from a keystore account, with the approval's fee edits.
-async fn send(d: &Daemon, params: &ApproveParams, from: Address, chain_id: u64, to: Address, data: Bytes) -> Result<B256, String> {
+async fn send(d: &Daemon, params: &ApproveParams, signer: WalletSigner, chain_id: u64, to: Address, data: Bytes) -> Result<B256, String> {
+    let from = signer.address();
     let request = TransactionRequest::default().from(from).to(to).input(data.into());
     let prepared = tx::prepare(d, request, chain_id, true, Default::default()).await.map_err(|e| e.message)?;
     let (prepared, _) = params.overrides.apply(&prepared)?;
@@ -715,8 +726,6 @@ async fn send(d: &Daemon, params: &ApproveParams, from: Address, chain_id: u64, 
     {
         return Err(format!("sending it fails to simulate ({reason}); approve with --force to send anyway"));
     }
-    let password = params.passwords.get(&from).cloned().or_else(|| params.password.clone());
-    let signer = d.signer(from, password).await.map_err(|e| e.message)?;
     let raw = tx::sign(&prepared, signer).await?;
     let provider = d.provider(chain_id).map_err(|e| e.message)?;
     let pending = provider
@@ -877,22 +886,26 @@ mod tests {
         safe::{account::ChainState, contracts::Version, deploy::SafeConfig},
     };
 
-    #[tokio::test]
-    async fn concurrent_proposals_reserve_nonces_per_chain() {
+    async fn test_daemon(owner: Address) -> Arc<Daemon> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rpc = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route("/", axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
             axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": "0x" }))
         }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut config = Config { offline: true, ..Default::default() };
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/safe-{}", uuid::Uuid::new_v4()));
+        let mut config = Config {
+            offline: true,
+            foundry_keystores: vec![],
+            frame_signers: Some(home.join("frame")),
+            ..Default::default()
+        };
         for chain in config.chains.values_mut() {
             chain.rpc = rpc.clone();
         }
-        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/safe-nonces");
         let d = Daemon::new(config, Paths::new(Some(home)).unwrap()).unwrap();
         let setup = SafeConfig {
-            owners: vec![Address::repeat_byte(1)],
+            owners: vec![owner],
             threshold: 1,
             version: Version::V1_4_1,
             salt_nonce: U256::ZERO,
@@ -907,6 +920,39 @@ mod tests {
             config: Some(setup),
             chains: BTreeMap::from([(1, ChainState::Counterfactual), (10, ChainState::Counterfactual)]),
         });
+        d
+    }
+
+    #[tokio::test]
+    async fn locked_non_owner_executor_requests_password_before_signing() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let owner = signer.address();
+        let d = test_daemon(owner).await;
+        let payer = Address::repeat_byte(3);
+        let dir = d.paths.state.parent().unwrap().join("keystores");
+        std::fs::create_dir_all(&dir).unwrap();
+        let keystore = json!({ "version": 3, "address": payer, "crypto": {} });
+        std::fs::write(dir.join("deployer"), keystore.to_string()).unwrap();
+        d.keyring.lock().unwrap().rescan(&[dir], None, &BTreeMap::new(), &[]);
+        d.keyring.lock().unwrap().insert(vec![signer]);
+
+        let call = (Address::repeat_byte(4), U256::ZERO, Bytes::new(), CALL);
+        let queued = d.safe_propose("test", 10, call, None, "safe send", None).await.unwrap();
+        let id = queued["id"].as_u64().unwrap();
+        let params = serde_json::from_value(json!({
+            "id": id, "signers": [owner], "execute": payer,
+        })).unwrap();
+        let err = d.approve(params).await.unwrap_err();
+        assert_eq!(err.code, ControlError::LOCKED);
+        let (item, _) = d.queue.get(id).unwrap();
+        assert!(item.history.is_empty());
+        assert!(d.state.lock().unwrap().safe_txs.is_empty());
+        std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_proposals_reserve_nonces_per_chain() {
+        let d = test_daemon(Address::repeat_byte(1)).await;
         let submit = |chain, nonce, to| d.safe_propose(
             "test", chain, (Address::repeat_byte(to), U256::ZERO, Bytes::new(), CALL), nonce, "safe send", None,
         );

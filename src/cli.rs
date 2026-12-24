@@ -1,6 +1,6 @@
 //! Command-line client for the control socket.
 
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 
 use alloy::primitives::{U256, utils::parse_units};
 use anyhow::{Result, anyhow, bail};
@@ -117,7 +117,7 @@ pub fn password(prompt: &str) -> Result<String> {
         Ok(dialoguer::Password::new().with_prompt(prompt).interact()?)
     } else {
         let mut line = String::new();
-        std::io::stdin().read_to_string(&mut line)?;
+        std::io::stdin().read_line(&mut line)?;
         Ok(line.lines().next().unwrap_or_default().to_owned())
     }
 }
@@ -646,18 +646,24 @@ async fn show(c: &mut Client, id: u64, overrides: &FeeOverrides) -> Result<(Item
 async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &FeeOverrides, force: bool) -> Result<()> {
     let id = item.id;
     check_simulation(item, preview, force)?;
-    let mut password_value = None;
-    if preview["needsPassword"].as_bool().unwrap_or(false) {
+    let prompt = || {
         let account = item.account.map(|a| a.to_string()).unwrap_or_default();
-        password_value = Some(password(&format!("Password for {account}"))?);
+        password(&format!("Password for {account}"))
+    };
+    let mut params = json!({ "id": id, "overrides": overrides, "force": force });
+    if preview["needsPassword"].as_bool().unwrap_or(false) {
+        params["password"] = json!(prompt()?);
     }
     if preview["ledger"].as_bool().unwrap_or(false) {
         eprintln!("confirm on your Ledger…");
     }
-    let result = c
-        .call("queue_approve", json!({ "id": id, "overrides": overrides, "password": password_value, "force": force }))
-        .await
-        .map_err(control)?;
+    let result = match c.call("queue_approve", params.clone()).await {
+        Err(e) if e.code == ControlError::LOCKED && params["password"].is_null() => {
+            params["password"] = json!(prompt()?);
+            c.call("queue_approve", params).await
+        }
+        result => result,
+    }.map_err(control)?;
     let field = |key: &str| style(result[key].as_str().unwrap_or_default().to_owned()).cyan();
     match () {
         _ if result.get("bundle").is_some() => {
