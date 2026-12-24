@@ -521,7 +521,7 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {
             let Id { id } = param(p)?;
-            let (item, _) = d.queue.get(id).ok_or_else(|| ControlError::new(format!("no queued request #{id}")))?;
+            let (item, _) = d.queue.get(id).ok_or_else(|| ControlError::not_queued(id))?;
             Ok(json!(item))
         }
         "queue_approve" => {

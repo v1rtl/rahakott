@@ -4,7 +4,7 @@
 //! `safe_queue` lists every waiting transaction, signable here or not.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -27,8 +27,9 @@ use crate::{
 
 pub async fn track(d: Arc<Daemon>) {
     let interval = Duration::from_secs(d.config.safe_poll_secs.max(10));
+    let mut missing = HashSet::new();
     loop {
-        sync(&d).await;
+        sync(&d, &mut missing).await;
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = d.safe_refresh.notified() => {}
@@ -43,17 +44,22 @@ struct Candidate {
     signed: BTreeSet<Address>,
 }
 
-async fn sync(d: &Arc<Daemon>) {
-    // Safe transactions still waiting somewhere; queue items for any other are done.
-    let mut live: HashSet<B256> = HashSet::new();
-    let mut unknown: HashSet<(Address, u64)> = HashSet::new();
+async fn sync(d: &Arc<Daemon>, missing: &mut HashSet<u64>) {
+    // Reconcile only the IDs present before polling. A nonce can have several competing proposals.
+    let mut previous = HashMap::new();
+    for (id, tx) in d.queue.safe_queued() {
+        previous.entry((tx.safe, tx.chain_id)).or_insert_with(BTreeMap::new).insert(tx.hash, (id, tx));
+    }
+    let last_missing = std::mem::take(missing);
     for (safe, account) in d.safes() {
         for (&chain_id, &state) in &account.chains {
+            let mut existing = previous.remove(&(safe, chain_id)).unwrap_or_default();
             let on_chain = match account::read(d, chain_id, safe).await {
+                // An RPC behind the deployment isn't evidence the queue is empty.
+                Ok(None) if state == ChainState::Deployed => continue,
                 Ok(on_chain) => on_chain,
                 Err(err) => {
                     tracing::debug!(%safe, chain_id, err, "safe sync");
-                    unknown.insert((safe, chain_id));
                     continue;
                 }
             };
@@ -66,6 +72,7 @@ async fn sync(d: &Arc<Daemon>) {
             }
 
             let mut queued = vec![];
+            let mut incomplete = false;
             if on_chain.is_some()
                 && let Some(service) = d.safe_services.tx_service(chain_id)
             {
@@ -73,7 +80,7 @@ async fn sync(d: &Arc<Daemon>) {
                     Ok(txs) => queued = txs,
                     Err(err) => {
                         tracing::debug!(%safe, chain_id, err, "safe queue");
-                        unknown.insert((safe, chain_id));
+                        incomplete = true;
                     }
                 }
             }
@@ -93,6 +100,9 @@ async fn sync(d: &Arc<Daemon>) {
 
             let mut candidates: BTreeMap<B256, (Candidate, Source)> = BTreeMap::new();
             for t in queued {
+                if t.safe != safe || t.is_executed || t.nonce < nonce {
+                    continue;
+                }
                 let hash = t.safe_tx().hash(chain_id, safe);
                 let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
                 candidates.insert(hash, (Candidate { hash, nonce: t.nonce, signed }, Source::Service(t)));
@@ -113,31 +123,49 @@ async fn sync(d: &Arc<Daemon>) {
                 owners.iter().copied().filter(|o| keyring.contains(*o)).collect()
             };
             for (hash, (candidate, source)) in candidates {
+                let old = existing.remove(&hash);
                 if execution_pending(d, chain_id, hash).await {
+                    if let Some((id, _)) = old {
+                        retire(d, id, "execution pending");
+                    }
                     continue;
                 }
                 let can_sign = candidate.signed.len() < threshold as usize
                     && local.iter().any(|o| !candidate.signed.contains(o));
                 let ready = candidate.signed.len() >= threshold as usize && candidate.nonce == nonce;
                 if !(can_sign || ready) || still_dismissed(d, hash, &candidate.signed, ready) {
+                    if !incomplete && let Some((id, _)) = old {
+                        retire(d, id, "no longer signable or ready to execute");
+                    }
                     continue;
                 }
-                live.insert(hash);
-                if let Err(err) = offer(d, safe, chain_id, &candidate, source).await {
+                if let Err(err) = offer(d, safe, chain_id, &candidate, source, old).await {
                     tracing::debug!(%safe, chain_id, %hash, error = err.message, "safe transaction not queued");
+                }
+            }
+            for (id, tx) in existing.into_values() {
+                if tx.tx.nonce < nonce {
+                    retire(d, id, "executed or replaced");
+                } else if !incomplete {
+                    // The service can omit a proposal for a poll while indexing it. Only
+                    // treat absence as deletion after two complete reads with an unused nonce.
+                    if tx.proposed && !last_missing.contains(&id) {
+                        missing.insert(id);
+                    } else {
+                        retire(d, id, "no longer in the Safe queue");
+                    }
                 }
             }
         }
     }
 
-    for item in d.queue.list().into_iter().filter(|i| i.kind == Kind::SafeQueued) {
-        let hash = item.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok());
-        let safe = item.account.unwrap_or_default();
-        if unknown.contains(&(safe, item.chain_id)) || hash.is_some_and(|h| live.contains(&h)) {
-            continue;
-        }
-        d.queue.resolve(item.id, Err(RpcError::rejected("executed or replaced")), "executed or replaced");
+    for (id, _) in previous.into_values().flat_map(BTreeMap::into_values) {
+        retire(d, id, "Safe or chain removed");
     }
+}
+
+fn retire(d: &Daemon, id: u64, reason: &str) {
+    d.queue.resolve(id, Err(RpcError::rejected(reason)), reason);
 }
 
 /// The Safe still has this nonce. Offer the transaction again if the submission
@@ -339,52 +367,128 @@ impl Daemon {
 
 /// Queues a Safe transaction, unless it's already queued with the same signatures. A dapp's
 /// request for the same transaction already stands for it.
-async fn offer(d: &Arc<Daemon>, safe: Address, chain_id: u64, candidate: &Candidate, source: Source) -> Result<(), RpcError> {
+async fn offer(
+    d: &Arc<Daemon>,
+    safe: Address,
+    chain_id: u64,
+    candidate: &Candidate,
+    source: Source,
+    existing: Option<(u64, Box<PreparedSafeTx>)>,
+) -> Result<(), RpcError> {
     let hash = candidate.hash;
-    let existing = d.queue.list().into_iter().find(|i| {
-        matches!(i.kind, Kind::SafeQueued | Kind::SafeTx) && i.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok()) == Some(hash)
-    });
-    if let Some(item) = &existing {
-        if item.kind == Kind::SafeTx {
+    if let Some((_, tx)) = &existing {
+        if tx.signatures.keys().eq(candidate.signed.iter()) && (tx.proposed || matches!(source, Source::Local(_))) {
             return Ok(());
         }
-        if let Some((_, Payload::SafeTx(tx))) = d.queue.get(item.id) {
-            if tx.signatures.keys().eq(candidate.signed.iter()) {
-                return Ok(());
-            }
-            // A partial local snapshot mustn't replace confirmations during a service outage.
-            if tx.proposed && matches!(source, Source::Local(_)) {
-                return Ok(());
-            }
+        // A partial local snapshot mustn't replace confirmations during a service outage.
+        if tx.proposed && matches!(source, Source::Local(_)) {
+            return Ok(());
         }
+    } else if d.queue.list().iter().any(|i| {
+        i.kind == Kind::SafeTx && i.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok()) == Some(hash)
+    }) {
+        return Ok(());
     }
     let prepared: PreparedSafeTx = match source {
         Source::Service(t) => multisig::from_queued(d, safe, chain_id, &t).await?,
         Source::Local(p) => multisig::from_pending(d, &p).await?,
     };
-    if let Some(item) = existing
-        && !d.queue.resolve(item.id, Err(RpcError::rejected("replaced by a newer copy")), "updated")
-    {
-        return Ok(());
-    }
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
     let origin = if prepared.origin == "safe" { prepared.label.clone() } else { prepared.origin.clone() };
-    let waiter = d
-        .push(NewItem {
-            kind: Kind::SafeQueued,
-            origin,
-            method: "safe queue".into(),
-            account: Some(safe),
-            chain_id,
-            summary: prepared.summary(),
-            details,
-            data: json!(prepared.data()),
-            payload: Payload::SafeTx(Box::new(prepared)),
-            dedupe: Some(format!("safe-queued:{hash}")),
-        })
-        .await;
-    // Nobody waits on these; the item stays until it's approved, rejected, or done elsewhere.
-    drop(waiter);
+    let new = NewItem {
+        kind: Kind::SafeQueued,
+        origin,
+        method: "safe queue".into(),
+        account: Some(safe),
+        chain_id,
+        summary: prepared.summary(),
+        details,
+        data: prepared.data(),
+        payload: Payload::SafeTx(Box::new(prepared)),
+        dedupe: Some(format!("safe-queued:{hash}")),
+    };
+    if let Some((id, previous)) = existing {
+        d.queue.refresh_safe(id, &previous, new);
+    } else {
+        // No caller waits on a synced transaction.
+        drop(d.push(new).await);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::{primitives::Bytes, signers::{SignerSync, local::PrivateKeySigner}};
+    use crate::{ledger::LedgerAccount, queue::QueueEvent, safe::multisig::{PendingSafeTx, tests::test_daemon}};
+
+    #[tokio::test]
+    async fn signature_refresh_preserves_the_selection_and_an_in_flight_approval() {
+        let signer = PrivateKeySigner::random();
+        let owner = signer.address();
+        let d = test_daemon(owner).await;
+        let safe = d.resolve_safe("test").unwrap().0;
+        let local = LedgerAccount { address: owner, path: String::new() };
+        d.keyring.lock().unwrap().rescan(&[], None, &BTreeMap::new(), &[local]);
+        let proposal = |amount: u64| PendingSafeTx {
+            safe,
+            chain_id: 10,
+            tx: SafeTx::new(Address::repeat_byte(4), U256::from(amount), Bytes::new(), safe_tx::CALL, U256::ZERO),
+            signatures: BTreeMap::new(),
+            origin: "safe".into(),
+        };
+        let a = proposal(500);
+        let b = proposal(100);
+        let hash = a.tx.hash(10, safe);
+        let other = b.tx.hash(10, safe);
+        d.state.lock().unwrap().safe_txs.extend([(hash, a), (other, b)]);
+        let mut missing = HashSet::new();
+        sync(&d, &mut missing).await;
+        let ids = d.queue.ids(Default::default());
+        assert_eq!(ids.len(), 2);
+        let id = d.queue.safe_queued().into_iter().find(|(_, tx)| tx.hash == hash).unwrap().0;
+        let (before, _) = d.queue.claim(id).unwrap();
+        let mut events = d.queue.events.subscribe();
+        let signature = signer.sign_hash_sync(&hash).unwrap();
+        d.state.lock().unwrap().safe_txs.get_mut(&hash).unwrap().signatures.insert(owner, signature.as_bytes().to_vec().into());
+        sync(&d, &mut missing).await;
+        assert!(d.queue.get(id).unwrap().0.summary.contains("0/1 signed"));
+        assert!(d.queue.claim(id).is_err());
+        d.queue.note(id, "first attempt".into());
+        d.queue.release(id, None, None);
+
+        sync(&d, &mut missing).await;
+        assert_eq!(d.queue.ids(Default::default()), ids);
+        let QueueEvent::Updated { item } = events.try_recv().unwrap() else { panic!("expected in-place refresh") };
+        assert!(events.try_recv().is_err());
+        assert_eq!(item.id, id);
+        assert_eq!(item.created_at, before.created_at);
+        assert_eq!(item.history, ["first attempt"]);
+        assert_eq!(item.data["safeTxHash"], json!(hash));
+        assert!(item.summary.contains("1/1 signed"));
+        let preview = d.approve(serde_json::from_value(json!({"id": id, "dryRun": true})).unwrap()).await.unwrap();
+        assert_eq!(preview["safe"]["signed"], json!([owner]));
+        assert_eq!(preview["details"], json!(item.details));
+        let (other_id, _) = d.queue.safe_queued().into_iter().find(|(_, tx)| tx.hash == other).unwrap();
+        assert!(d.queue.get(other_id).unwrap().0.summary.contains("0/1 signed"));
+    }
+
+    #[tokio::test]
+    async fn one_missing_service_snapshot_does_not_remove_a_proposal() {
+        let d = test_daemon(Address::repeat_byte(1)).await;
+        let safe = d.resolve_safe("test").unwrap().0;
+        let mut tx: super::super::api::MultisigTx = serde_json::from_str(include_str!("testdata/optimism-queued.json")).unwrap();
+        tx.safe = safe;
+        tx.safe_tx_hash = tx.safe_tx().hash(10, safe);
+        let candidate = Candidate { hash: tx.safe_tx_hash, nonce: tx.nonce, signed: BTreeSet::new() };
+        offer(&d, safe, 10, &candidate, Source::Service(tx), None).await.unwrap();
+        let id = d.queue.ids(Default::default())[0];
+        let mut missing = HashSet::new();
+        sync(&d, &mut missing).await;
+        assert_eq!(d.queue.ids(Default::default()), [id]);
+        sync(&d, &mut missing).await;
+        assert!(d.queue.ids(Default::default()).is_empty());
+        assert_eq!(d.queue.claim(id).unwrap_err().code, ControlError::NOT_QUEUED);
+    }
 }

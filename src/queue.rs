@@ -21,7 +21,8 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
 use crate::{
-    assets::Token, batch::PreparedBatch, config::ChainConfig, rpc::RpcError, safe::{message::PreparedSafeMessage, multisig::PreparedSafeTx}, tx::PreparedTx,
+    assets::Token, batch::PreparedBatch, config::ChainConfig, daemon::ControlError, rpc::RpcError,
+    safe::{message::PreparedSafeMessage, multisig::PreparedSafeTx}, tx::PreparedTx,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,13 +213,40 @@ impl Queue {
         self.entries.lock().unwrap().get(&id).map(|e| (e.item.clone(), e.payload.clone()))
     }
 
+    /// Only the entries owned by Safe sync, never a dapp waiting for approval.
+    pub fn safe_queued(&self) -> Vec<(u64, Box<PreparedSafeTx>)> {
+        self.entries.lock().unwrap().values().filter_map(|entry| match &entry.payload {
+            Payload::SafeTx(tx) if entry.item.kind == Kind::SafeQueued => Some((entry.item.id, tx.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    /// Publish a new snapshot without invalidating a selection, history or waiters.
+    /// An approval may have claimed, changed or removed it while sync was doing I/O.
+    pub fn refresh_safe(&self, id: u64, previous: &PreparedSafeTx, new: NewItem) {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(&id) else { return };
+        let (Payload::SafeTx(current), Payload::SafeTx(next)) = (&entry.payload, &new.payload) else { return };
+        if entry.busy || entry.item.kind != Kind::SafeQueued || new.kind != Kind::SafeQueued
+            || current.hash != previous.hash || current.hash != next.hash || current.signatures != previous.signatures
+        {
+            return;
+        }
+        entry.item.origin = new.origin;
+        entry.item.summary = new.summary;
+        entry.item.details = new.details;
+        entry.item.data = new.data;
+        entry.payload = new.payload;
+        let _ = self.events.send(QueueEvent::Updated { item: entry.item.clone() });
+    }
+
     /// Claims an item for approval so two approvals can't run at once.
-    pub fn claim(&self, id: u64) -> Result<(Item, Payload), String> {
+    pub fn claim(&self, id: u64) -> Result<(Item, Payload), ControlError> {
         let mut entries = self.entries.lock().unwrap();
         self.expire(&mut entries, id);
-        let entry = entries.get_mut(&id).ok_or_else(|| format!("no queued request #{id}"))?;
+        let entry = entries.get_mut(&id).ok_or_else(|| ControlError::not_queued(id))?;
         if entry.busy {
-            return Err(format!("request #{id} is already being approved"));
+            return Err(ControlError::new(format!("request #{id} is already being approved")));
         }
         entry.busy = true;
         Ok((entry.item.clone(), entry.payload.clone()))
