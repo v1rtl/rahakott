@@ -55,5 +55,7 @@ rahakott disconnect app.example.org
 ```
 
 Run `rahakott queue list` to inspect, approve or reject requests.
+If a signer or the gas payer named by `--execute` is locked, `queue approve`
+asks for its keystore password and unlocks it for that approval only.
 
 Configuration: `~/.config/rahakott/config.toml`. See `rahakott --help` for all commands.
