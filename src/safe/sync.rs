@@ -456,7 +456,7 @@ mod tests {
         assert!(d.queue.get(id).unwrap().0.summary.contains("0/1 signed"));
         assert!(d.queue.claim(id).is_err());
         d.queue.note(id, "first attempt".into());
-        d.queue.release(id, None, None);
+        d.queue.release(before.clone(), None, None);
 
         sync(&d, &mut missing).await;
         assert_eq!(d.queue.ids(Default::default()), ids);

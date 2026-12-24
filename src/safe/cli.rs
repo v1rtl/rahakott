@@ -1036,7 +1036,7 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
     let execute: Option<String> = match &args.execute {
         _ if args.no_execute => None,
         Some(e) if e == "relay" => Some("relay".into()),
-        Some(e) if e != "auto" => Some(account(c, e).await?.to_string()),
+        Some(e) if e != "auto" => Some(e.clone()),
         Some(_) => match funded.first() {
             Some(a) => Some(a.to_string()),
             None if relay_left => Some("relay".into()),
@@ -1046,7 +1046,7 @@ pub async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &Fe
             let mut options: Vec<(String, Option<String>)> = vec![];
             for e in &executors {
                 let Some(address) = e["address"].as_str().and_then(|a| a.parse::<Address>().ok()) else { continue };
-                if counts(Some(address)) >= threshold {
+                if funded.contains(&address) && counts(Some(address)) >= threshold {
                     let balance = e["balance"].as_str().unwrap_or_default();
                     options.push((format!("Execute now from {address} ({balance})"), Some(address.to_string())));
                 }
