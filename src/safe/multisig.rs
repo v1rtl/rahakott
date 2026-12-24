@@ -879,14 +879,14 @@ async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         config::{Config, Paths},
         safe::{account::ChainState, contracts::Version, deploy::SafeConfig},
     };
 
-    async fn test_daemon(owner: Address) -> Arc<Daemon> {
+    pub(in crate::safe) async fn test_daemon(owner: Address) -> Arc<Daemon> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rpc = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route("/", axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {

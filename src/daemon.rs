@@ -53,11 +53,25 @@ impl ControlError {
     pub const LOCKED: i64 = -32001;
     /// Approved here, but waiting for other owners of a Safe to sign elsewhere.
     pub const PENDING: i64 = -32002;
+    /// The selection disappeared before the daemon could act on it.
+    pub const NOT_QUEUED: i64 = -32003;
+
+    pub fn not_queued(id: u64) -> Self {
+        Self { code: Self::NOT_QUEUED, message: format!("no queued request #{id}") }
+    }
 
     pub fn new(message: impl Into<String>) -> Self {
         Self { code: -32000, message: message.into() }
     }
 }
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ControlError {}
 
 impl From<anyhow::Error> for ControlError {
     fn from(err: anyhow::Error) -> Self {
@@ -687,7 +701,7 @@ impl Daemon {
 
     pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {
         let (item, payload) = if params.dry_run {
-            self.queue.get(params.id).ok_or_else(|| ControlError::new(format!("no queued request #{}", params.id)))?
+            self.queue.get(params.id).ok_or_else(|| ControlError::not_queued(params.id))?
         } else {
             self.queue.claim(params.id)?
         };
