@@ -1,4 +1,4 @@
-//! Privacy Pools V2 (0xbow) router calls, read the way the contracts read them. A deposit
+//! Privacy Pools V2 (0xbow) router and vault calls, read the way the contracts read them. A deposit
 //! proof's public signals are `(commitment, tokenId, value, context)` and a transact proof's
 //! `(nullifiers, commitments, state root, keystore root, ASP root, amountOut, tokenIdOut,
 //! context)`, as in `ProofLibV2`; amounts are shown in the pool's share token and the router's
@@ -25,6 +25,7 @@ sol! {
         function depositExactShares(DepositProof _proof, NoteData _noteData, bytes _aspCiphertext, uint256 _maxUnderlyingIn) external returns (uint256 _underlyingIn);
         function depositExactSharesNative(DepositProof _proof, NoteData _noteData, bytes _aspCiphertext) external payable returns (uint256 _underlyingIn);
         function withdrawToUnderlying(TransactProof _proof, TransactParams _transactParams, NoteData[] _noteData, uint256 _minUnderlyingOut) external payable returns (uint256 _underlyingToRecipient, uint256 _underlyingFee);
+        function transact(TransactProof _proof, TransactParams _transactParams, NoteData[] _noteData) external;
         function VAULT() external view returns (address);
         function UNDERLYING() external view returns (address);
         function NATIVE_MODE() external view returns (bool);
@@ -64,6 +65,16 @@ pub struct Notes {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum PoolCall {
     #[serde(rename_all = "camelCase")]
+    Transact {
+        asset: Option<Asset>,
+        amount_out: U256,
+        processor: Address,
+        data: alloy::primitives::Bytes,
+        spends: usize,
+        notes: Notes,
+        context_matches: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     Deposit {
         /// The share token the note holds (`tokenId`), and the router's own vault.
         share: Asset,
@@ -99,17 +110,46 @@ pub enum PoolCall {
     },
 }
 
-/// The router functions `inspect` reads.
-pub const SELECTORS: [[u8; 4]; 3] = [
+/// The router and direct vault functions `inspect` reads.
+pub const SELECTORS: [[u8; 4]; 4] = [
+    IPPRouter::transactCall::SELECTOR,
     IPPRouter::depositExactSharesCall::SELECTOR,
     IPPRouter::depositExactSharesNativeCall::SELECTOR,
     IPPRouter::withdrawToUnderlyingCall::SELECTOR,
 ];
 
-/// Reads a PPRouter call to `router`; `None` for anything else.
+/// A direct PoolVault call pays the processor without a router unwrapping shares.
+async fn transact(provider: &DynProvider, input: &[u8], native: &str) -> Option<PoolCall> {
+    let c = IPPRouter::transactCall::abi_decode_validate(input).ok()?;
+    let signals = &c._proof.pubSignals;
+    if signals.len() != 8 || signals[2..].iter().any(|s| s.len() != 1) {
+        return None;
+    }
+    let amount = signals[5][0];
+    let address = Address::from_word(signals[6][0].into());
+    let asset = if amount.is_zero() {
+        None
+    } else if address == Address::repeat_byte(0xee) {
+        Some(Asset { address, symbol: native.to_owned(), decimals: 18 })
+    } else {
+        Some(asset(provider, address).await)
+    };
+    let context_matches = field_hash(&(c._transactParams.clone(), c._noteData.clone()).abi_encode_params()) == signals[7][0];
+    Some(PoolCall::Transact {
+        asset,
+        amount_out: amount,
+        processor: c._transactParams.processor,
+        data: c._transactParams.data,
+        spends: signals[0].len(),
+        notes: notes(&c._noteData),
+        context_matches,
+    })
+}
+
 pub async fn inspect(provider: &DynProvider, router: Address, input: &[u8], value: U256, native: &str) -> Option<PoolCall> {
     let contract = IPPRouter::new(router, provider);
     let deposit = match input.get(..4)?.try_into().ok()? {
+        IPPRouter::transactCall::SELECTOR => return transact(provider, input, native).await,
         IPPRouter::depositExactSharesCall::SELECTOR => {
             let c = IPPRouter::depositExactSharesCall::abi_decode(input).ok()?;
             Some((c._proof, c._noteData, c._aspCiphertext, c._maxUnderlyingIn))
@@ -197,6 +237,10 @@ impl PoolCall {
     /// For the queue's one-line summary.
     pub fn summary(&self) -> String {
         match self {
+            PoolCall::Transact { asset, amount_out, processor, .. } => match asset {
+                Some(asset) => format!("Privacy Pools withdrawal of {} to processor {processor}", asset.amount(*amount_out)),
+                None => "Privacy Pools private transfer".into(),
+            },
             PoolCall::Deposit { share, value, underlying, max_underlying_in, .. } => format!(
                 "Privacy Pools deposit {} for at most {}",
                 share.amount(*value),
@@ -219,6 +263,29 @@ impl PoolCall {
             }
         };
         match self {
+            PoolCall::Transact { asset, amount_out, processor, data, spends, notes, context_matches } => {
+                let action = match asset {
+                    Some(asset) => format!("withdraw {}", asset.amount(*amount_out)),
+                    None => "private transfer (no public payout)".into(),
+                };
+                rows.push(("privacy pool".into(), action));
+                rows.push(("  processor".into(), processor.to_string()));
+                if data.len() == 128 && let Ok(route) = PayoutRouting::abi_decode_validate(data) {
+                    rows.push(("  routing recipient".into(), route.recipient.to_string()));
+                    rows.push(("  fee recipient".into(), route.feeRecipient.to_string()));
+                    if !route.feeAmount.is_zero() {
+                        let fee = asset.as_ref().map_or_else(|| route.feeAmount.to_string(), |a| a.amount(route.feeAmount));
+                        rows.push(("  relay fee".into(), fee));
+                    }
+                    if !route.nativeGas.is_zero() {
+                        rows.push(("  gas funding".into(), format!("{} {symbol}", units(route.nativeGas, 18))));
+                    }
+                } else if !data.is_empty() {
+                    rows.push(("  processor data".into(), data.to_string()));
+                }
+                note_rows(&mut rows, *spends, notes);
+                context(&mut rows, *context_matches, "processor and note data");
+            }
             PoolCall::Deposit {
                 share,
                 vault,
@@ -300,12 +367,7 @@ impl PoolCall {
                     }
                     None => rows.push(("⚠ payout".into(), "the transact data isn't a payout routing".into())),
                 }
-                let plural = |n: usize| if n == 1 { "" } else { "s" };
-                rows.push(("  spends".into(), format!("{spends} note{}", plural(*spends))));
-                if notes.count > 0 {
-                    let published = if notes.published == 0 { ", none published" } else { "" };
-                    rows.push(("  change".into(), format!("{} new note{}{published}", notes.count, plural(notes.count))));
-                }
+                note_rows(&mut rows, *spends, notes);
                 context(&mut rows, *context_matches, "payout and note data");
             }
         }
@@ -313,9 +375,59 @@ impl PoolCall {
     }
 }
 
+fn note_rows(rows: &mut Vec<(String, String)>, spends: usize, notes: &Notes) {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    rows.push(("  spends".into(), format!("{spends} note{}", plural(spends))));
+    if notes.count > 0 {
+        let published = if notes.published == 0 { ", none published" } else { "" };
+        rows.push(("  change".into(), format!("{} new note{}{published}", notes.count, plural(notes.count))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_vault_withdrawal_distinguishes_processor_and_recipient() {
+        use alloy::providers::{Provider, ProviderBuilder};
+        let provider = ProviderBuilder::new().connect_http("http://localhost:1".parse().unwrap()).erased();
+        let processor = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let params = IPPRouter::TransactParams {
+            processor,
+            data: (recipient, Address::repeat_byte(3), U256::ZERO, U256::ZERO).abi_encode().into(),
+        };
+        let notes = vec![IPPRouter::NoteData {
+            hint: B256::repeat_byte(4),
+            data: vec![5, 6, 7].into(),
+        }];
+        let mut signals = vec![vec![U256::ONE]; 8];
+        signals[5][0] = U256::from(1_000_000_000_000_000u64);
+        signals[6][0] = U256::from_be_bytes(Address::repeat_byte(0xee).into_word().0);
+        signals[7][0] = field_hash(&(params.clone(), notes.clone()).abi_encode_params());
+        let mut call = IPPRouter::transactCall {
+            _proof: IPPRouter::TransactProof {
+                pA: Default::default(), pB: Default::default(), pC: Default::default(), pubSignals: signals,
+            },
+            _transactParams: params,
+            _noteData: notes,
+        };
+        let pool = inspect(&provider, Address::ZERO, &call.abi_encode(), U256::ZERO, "ETH").await.unwrap();
+        assert_eq!(pool.summary(), format!("Privacy Pools withdrawal of 0.001 ETH to processor {processor}"));
+        assert!(pool.rows("ETH").contains(&("  routing recipient".into(), recipient.to_string())));
+        assert!(matches!(pool, PoolCall::Transact { spends: 1, context_matches: true, .. }));
+
+        call._proof.pubSignals[5][0] = U256::ZERO;
+        call._transactParams.data = vec![8, 9].into();
+        let pool = inspect(&provider, Address::ZERO, &call.abi_encode(), U256::ZERO, "ETH").await.unwrap();
+        assert_eq!(pool.summary(), "Privacy Pools private transfer");
+        assert!(pool.rows("ETH").contains(&("  processor data".into(), "0x0809".into())));
+        assert!(matches!(pool, PoolCall::Transact { context_matches: false, .. }));
+
+        call._proof.pubSignals[5].clear();
+        assert!(inspect(&provider, Address::ZERO, &call.abi_encode(), U256::ZERO, "ETH").await.is_none());
+    }
 
     #[test]
     fn selectors_match_the_routers() {
