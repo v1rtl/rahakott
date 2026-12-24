@@ -55,6 +55,7 @@ rahakott disconnect app.example.org
 ```
 
 Run `rahakott queue list` to inspect, approve or reject requests.
+Use `rahakott queue list --no-pager` to print the full summaries and exit.
 Use `--account` to filter by address, Safe or keystore name, Ledger label or
 ENS name. Combine it with `--chain` (name or ID) to narrow the results further.
 

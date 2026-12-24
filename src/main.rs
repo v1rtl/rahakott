@@ -44,7 +44,7 @@ struct Cli {
     /// Colour output: `auto` colours only a terminal.
     #[arg(long, global = true, value_enum, default_value_t = Color::Auto)]
     color: Color,
-    /// Print long output directly instead of through `$PAGER`.
+    /// Print directly, skipping `$PAGER` and the interactive queue list.
     #[arg(short = 'P', long, global = true)]
     no_pager: bool,
     #[command(subcommand)]
@@ -213,7 +213,7 @@ async fn main() -> Result<()> {
         Command::Disconnect { origin } => cli::disconnect(&paths, origin.as_deref()).await,
         Command::Chain { origin, chain } => cli::chain(&paths, origin.as_deref(), &chain).await,
         Command::Queue { command, account, chain } => {
-            cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false }), account, chain).await
+            cli::queue(&paths, command.unwrap_or(cli::QueueCommand::List { json: false }), account, chain, !cli.no_pager).await
         }
         Command::Safe { command } => safe::cli::run(&paths, command).await,
         Command::Resolve { input, chain } => cli::resolve(&paths, &input, chain).await,

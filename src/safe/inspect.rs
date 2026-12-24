@@ -231,7 +231,7 @@ impl SafeExec {
             None => {
                 let call = &self.call;
                 let verb = if call.operation == DELEGATECALL { "⚠ Safe delegatecall" } else { "Safe call" };
-                let mut summary = format!("{verb} {}", call.to);
+                let mut summary = verb.to_owned();
                 if !call.value.is_zero() {
                     summary.push_str(&format!(" with {} {symbol}", eth(call.value)));
                 }
@@ -241,6 +241,7 @@ impl SafeExec {
                 if let Some(call) = call.view.summary(symbol) {
                     summary.push_str(&format!(" · {call}"));
                 }
+                summary.push_str(&format!(" · target {}", call.to));
                 summary
             }
         }
