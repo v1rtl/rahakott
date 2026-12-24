@@ -494,7 +494,7 @@ async fn queue_filter(c: &mut Client, account: Option<&str>, chain: Option<&str>
     })
 }
 
-pub async fn queue(paths: &Paths, cmd: QueueCommand, account: Option<String>, chain: Option<String>) -> Result<()> {
+pub async fn queue(paths: &Paths, cmd: QueueCommand, account: Option<String>, chain: Option<String>, interactive: bool) -> Result<()> {
     let mut c = client(paths).await?;
     let filter = queue_filter(&mut c, account.as_deref(), chain.as_deref()).await?;
     match cmd {
@@ -506,11 +506,12 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand, account: Option<String>, ch
             }
             if items.is_empty() {
                 println!("{}", empty_queue(filter));
-            } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            } else if interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 browse(&mut c, items, filter).await?;
             } else {
                 for item in &items {
-                    print_header(item);
+                    let (header, summary) = header_lines(item);
+                    println!("{header}\n      {summary}");
                 }
             }
         }
@@ -806,6 +807,12 @@ fn chain_label(item: &Item) -> String {
 }
 
 fn print_header(item: &Item) {
+    let (header, summary) = header_lines(item);
+    println!("{}", fit(&header, 0));
+    println!("      {}", fit(&summary, 6));
+}
+
+fn header_lines(item: &Item) -> (String, String) {
     let kind = serde_json::to_value(item.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let account = match (&item.account_name, item.account) {
         (Some(name), _) => style(name.clone()).cyan().to_string(),
@@ -822,8 +829,7 @@ fn print_header(item: &Item) {
         style(chain_label(item)).dim(),
         style(age(item)).dim(),
     );
-    println!("{}", fit(&header, 0));
-    println!("      {}", fit(&highlight(&item.summary), 6));
+    (header, highlight(&item.summary))
 }
 
 /// Cuts a line to the terminal width, less `indent` columns already used. Left alone when

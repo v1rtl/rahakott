@@ -332,7 +332,7 @@ impl PreparedSafeTx {
 
     pub fn summary(&self) -> String {
         let mut summary = if self.simulation.is_some() { "⚠ reverts · ".to_owned() } else { String::new() };
-        summary.push_str(&format!("{}/{} signed · ", self.signed(), self.threshold));
+        summary.push_str(&format!("nonce {} · {}/{} signed · ", self.tx.nonce, self.signed(), self.threshold));
         summary.push_str(&self.view.summary(&self.symbol));
         summary
     }

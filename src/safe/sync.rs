@@ -263,6 +263,9 @@ impl Daemon {
             match service.queued(safe, nonce).await {
                 Ok(txs) => {
                     for t in txs {
+                        if t.safe != safe || t.is_executed || t.nonce < nonce {
+                            continue;
+                        }
                         let tx = t.safe_tx();
                         let hash = tx.hash(chain_id, safe);
                         let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
@@ -330,7 +333,14 @@ impl Daemon {
             }
             let status = match () {
                 _ if ready => "ready to execute".to_owned(),
-                _ if signed.len() >= threshold as usize => format!("signed; executes after nonce {nonce}"),
+                _ if signed.len() >= threshold as usize => {
+                    let last = w.tx.nonce.saturating_sub(U256::ONE);
+                    if last == nonce {
+                        format!("waiting for nonce {nonce}")
+                    } else {
+                        format!("waiting for nonces {nonce}–{last}")
+                    }
+                }
                 _ => format!("needs {} more", threshold as usize - signed.len()),
             };
 
@@ -422,6 +432,28 @@ mod tests {
     use super::*;
     use alloy::{primitives::Bytes, signers::{SignerSync, local::PrivateKeySigner}};
     use crate::{ledger::LedgerAccount, queue::QueueEvent, safe::multisig::{PendingSafeTx, tests::test_daemon}};
+
+    #[tokio::test]
+    async fn signed_proposals_show_all_blocking_nonces() {
+        let signer = PrivateKeySigner::random();
+        let owner = signer.address();
+        let d = test_daemon(owner).await;
+        let safe = d.resolve_safe("test").unwrap().0;
+        for nonce in [0u64, 1, 4] {
+            let tx = SafeTx::new(Address::repeat_byte(4), U256::ONE, Bytes::new(), safe_tx::CALL, U256::from(nonce));
+            let hash = tx.hash(10, safe);
+            let signature = signer.sign_hash_sync(&hash).unwrap();
+            d.state.lock().unwrap().safe_txs.insert(hash, PendingSafeTx {
+                safe, chain_id: 10, tx, origin: "safe".into(),
+                signatures: BTreeMap::from([(owner, signature.as_bytes().to_vec().into())]),
+            });
+        }
+        let queue = d.safe_queue("test", vec![10]).await.unwrap();
+        let txs = &queue["chains"][0]["txs"];
+        assert_eq!(txs[0]["status"], "ready to execute");
+        assert_eq!(txs[1]["status"], "waiting for nonce 0");
+        assert_eq!(txs[2]["status"], "waiting for nonces 0–3");
+    }
 
     #[tokio::test]
     async fn signature_refresh_preserves_the_selection_and_an_in_flight_approval() {
