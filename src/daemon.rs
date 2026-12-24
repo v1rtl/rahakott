@@ -700,7 +700,7 @@ impl Daemon {
     }
 
     pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {
-        let (item, payload) = if params.dry_run {
+        let (mut item, payload) = if params.dry_run {
             self.queue.get(params.id).ok_or_else(|| ControlError::not_queued(params.id))?
         } else {
             self.queue.claim(params.id)?
@@ -726,7 +726,15 @@ impl Daemon {
                         ControlError::PENDING => Some(err.message.clone()),
                         _ => Some(format!("approval failed: {}", err.message)),
                     };
-                    self.queue.release(item.id, note, payload.clone());
+                    // Signatures can survive a failed execution. Publish the same state
+                    // that the next approval will use, even if Safe sync has no changes.
+                    if let Some(Payload::SafeTx(tx)) = payload {
+                        item.summary = tx.summary();
+                        item.details = tx.details();
+                        item.data = tx.data();
+                        self.ens.annotate(self, item.chain_id, &mut item.details).await;
+                    }
+                    self.queue.release(item, note, payload.clone());
                 }
             }
         }

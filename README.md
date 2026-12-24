@@ -77,7 +77,9 @@ rahakott queue approve --execute gas-payer --account safe:treasury
 An explicit ID must match any filters you pass. `queue reject --all` only
 rejects matching requests when filtered.
 
-If a signer or the gas payer named by `--execute` is locked, `queue approve`
-asks for its keystore password and unlocks it for that approval only.
+For Safe transactions, the account named by `--execute` pays gas on the
+request's chain. Use `--no-execute` to collect signatures without sending.
+If a signer or the gas payer is locked, `queue approve` asks for its keystore
+password and unlocks it for that approval only.
 
 Configuration: `~/.config/rahakott/config.toml`. See `rahakott --help` for all commands.

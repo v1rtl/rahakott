@@ -253,7 +253,8 @@ impl Queue {
     }
 
     /// Releases a claim after a failed approval, recording why.
-    pub fn release(&self, id: u64, note: Option<String>, payload: Option<Payload>) {
+    pub fn release(&self, item: Item, note: Option<String>, payload: Option<Payload>) {
+        let id = item.id;
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get_mut(&id) {
             entry.busy = false;
@@ -263,6 +264,10 @@ impl Queue {
                 return;
             }
             if let Some(payload) = payload {
+                // Keep any history recorded while the approval held the claim.
+                entry.item.summary = item.summary;
+                entry.item.details = item.details;
+                entry.item.data = item.data;
                 entry.payload = payload;
             }
             if let Some(note) = note {
@@ -416,7 +421,7 @@ mod tests {
             let queue = Queue::new(Duration::from_millis(20));
             let waiter = queue.push(item(Kind::Access, "a"), String::new(), None);
             let id = waiter.id;
-            queue.claim(id).unwrap();
+            let (item, _) = queue.claim(id).unwrap();
             let mut result = tokio::spawn(waiter.wait());
             assert!(tokio::time::timeout(Duration::from_millis(40), &mut result).await.is_err());
             assert_eq!(queue.list().len(), 1);
@@ -424,7 +429,7 @@ mod tests {
                 assert!(queue.resolve(id, Ok(Value::Bool(true)), "approved"));
                 assert_eq!(result.await.unwrap().unwrap(), Value::Bool(true));
             } else {
-                queue.release(id, None, None);
+                queue.release(item, None, None);
                 assert_eq!(result.await.unwrap().unwrap_err().message, "Request expired");
             }
             assert!(queue.list().is_empty());

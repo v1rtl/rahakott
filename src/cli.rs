@@ -74,7 +74,7 @@ impl std::str::FromStr for QueueTarget {
     }
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 pub struct ApproveArgs {
     /// EIP-1559 maxFeePerGas, e.g. `30gwei` (a bare number is gwei).
     #[arg(long, value_parser = parse_fee)]
@@ -527,7 +527,7 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand, account: Option<String>, ch
         }
         QueueCommand::Approve { target, args } => {
             with_request(&mut c, target, filter, "Approve which request?", async |c, item| {
-                approve_item(c, item, &args).await
+                approve_item(c, item, args.clone()).await
             }).await?;
         }
         QueueCommand::Reject { id, all } => {
@@ -657,7 +657,7 @@ async fn browse(c: &mut Client, mut items: Vec<Item>, filter: QueueFilter) -> Re
         let outcome = async {
             let overrides = FeeOverrides::default();
             let item = get(c, id, filter).await?;
-            let preview = show(c, &item, &overrides).await?;
+            let preview = show(c, &item, &overrides, None).await?;
             println!();
             let action = dialoguer::Select::new()
                 .with_prompt(format!("#{id}"))
@@ -691,10 +691,10 @@ async fn browse(c: &mut Client, mut items: Vec<Item>, filter: QueueFilter) -> Re
 
 pub async fn approve(c: &mut Client, id: u64, args: ApproveArgs) -> Result<()> {
     let item = get(c, id, QueueFilter::default()).await?;
-    approve_item(c, &item, &args).await
+    approve_item(c, &item, args).await
 }
 
-async fn approve_item(c: &mut Client, item: &Item, args: &ApproveArgs) -> Result<()> {
+async fn approve_item(c: &mut Client, item: &Item, mut args: ApproveArgs) -> Result<()> {
     let id = item.id;
     let overrides = FeeOverrides {
         max_fee: args.max_fee,
@@ -703,10 +703,19 @@ async fn approve_item(c: &mut Client, item: &Item, args: &ApproveArgs) -> Result
         gas_limit: args.gas_limit,
         blob_fee: args.blob_fee,
     };
-    let preview = show(c, item, &overrides).await?;
+    // Resolve once so the preview checks the exact account that will pay for execution.
+    let executor = match args.execute.as_deref() {
+        None | Some("auto" | "relay") => None,
+        Some(input) => {
+            let address = crate::safe::cli::account(c, input).await?;
+            args.execute = Some(address.to_string());
+            Some(address)
+        }
+    };
+    let preview = show(c, item, &overrides, executor).await?;
     check_simulation(item, &preview, args.force)?;
     if preview.get("safe").is_some() {
-        return crate::safe::cli::submit(c, item, &preview, &overrides, args).await;
+        return crate::safe::cli::submit(c, item, &preview, &overrides, &args).await;
     }
     if !args.yes {
         if !std::io::stdin().is_terminal() {
@@ -723,9 +732,9 @@ async fn approve_item(c: &mut Client, item: &Item, args: &ApproveArgs) -> Result
 
 /// Prints a request as it would be approved: a transaction in its final form, with edits
 /// applied and any warnings. Returns the dry-run preview.
-async fn show(c: &mut Client, item: &Item, overrides: &FeeOverrides) -> Result<Value> {
+async fn show(c: &mut Client, item: &Item, overrides: &FeeOverrides, executor: Option<alloy::primitives::Address>) -> Result<Value> {
     let preview = c
-        .call("queue_approve", json!({ "id": item.id, "overrides": overrides, "dryRun": true }))
+        .call("queue_approve", json!({ "id": item.id, "overrides": overrides, "dryRun": true, "execute": executor }))
         .await
         .map_err(control)?;
     if preview.get("details").is_none() {

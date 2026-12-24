@@ -470,8 +470,15 @@ pub(super) fn default_signers(d: &Daemon, owners: &[Address], signatures: &BTree
 type Approval = Result<(Value, Value), (ControlError, Option<Payload>)>;
 
 pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedSafeTx) -> Approval {
+    let executor = params.execute.as_deref().map(Executor::parse).transpose().map_err(|e| (e, None))?;
+    // The Safe simulation doesn't pay gas. Check the actual sender before asking
+    // owners to sign or sharing any signatures with the Transaction Service.
+    let payer_info = match executor {
+        Some(Executor::Account(from)) => Some(executor_info(d, &ptx, from).await.map_err(|e| (ControlError::new(e), None))?),
+        _ => None,
+    };
     if params.dry_run {
-        return Ok((Value::Null, preview(d, &ptx).await));
+        return Ok((Value::Null, preview(d, &ptx, payer_info).await));
     }
     let keep = |p: &PreparedSafeTx| Some(Payload::SafeTx(Box::new(p.clone())));
     let err = |message: String, p: &PreparedSafeTx| (ControlError::new(message), keep(p));
@@ -486,12 +493,8 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
 
     // Resolve the payer before collecting or sharing signatures. A missing password must
     // reach the CLI as LOCKED, and a one-off decrypt covers both deployment and execution.
-    let executor = params.execute.as_deref().map(Executor::parse).transpose().map_err(|e| (e, None))?;
     let payer = match executor {
         Some(Executor::Account(from)) => {
-            if !d.keyring.lock().unwrap().contains(from) {
-                return Err((ControlError::new(format!("{from} isn't in any known keystore")), None));
-            }
             let password = params.passwords.get(&from).cloned().or_else(|| params.password.clone());
             Some(d.signer(from, password).await.map_err(|e| (e, None))?)
         }
@@ -524,6 +527,7 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
             return Err(err(format!("{owner}'s signature doesn't recover to it"), &ptx));
         }
         ptx.signatures.insert(owner, signature);
+        ptx.view.signatures.push(SafeSignature { signer: Some(owner), kind: "signature", owner: Some(true) });
         signed.push(owner);
     }
     if !signed.is_empty() {
@@ -669,6 +673,33 @@ fn exec_signatures(ptx: &PreparedSafeTx, sender: Option<Address>) -> Result<Byte
     Ok(safe_tx::pack(&signatures))
 }
 
+async fn executor_info(d: &Daemon, ptx: &PreparedSafeTx, from: Address) -> Result<Value, String> {
+    let (needs_password, ledger) = {
+        let keyring = d.keyring.lock().unwrap();
+        if !keyring.contains(from) {
+            return Err(format!("{from} isn't in any known keystore"));
+        }
+        (keyring.needs_password(from), keyring.ledger(from).is_some())
+    };
+    let provider = d.provider(ptx.chain_id).map_err(|e| e.message)?;
+    let balance = provider.get_balance(from).await.map_err(|e| {
+        format!("couldn't check executor {from}'s balance on {}: {}", ptx.chain_name, RpcError::from_transport(e).message)
+    })?;
+    if balance.is_zero() {
+        return Err(format!(
+            "executor {from} has 0 {} on {}; fund it for gas, choose a funded --execute account, or use --no-execute to sign only",
+            ptx.symbol, ptx.chain_name
+        ));
+    }
+    Ok(json!({
+        "address": from,
+        "balance": format!("{} {}", tx::eth(balance), ptx.symbol),
+        "funded": true,
+        "needsPassword": needs_password,
+        "ledger": ledger,
+    }))
+}
+
 async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut PreparedSafeTx, signer: WalletSigner) -> Result<B256, String> {
     let from = signer.address();
     if !ptx.deployed {
@@ -721,9 +752,24 @@ async fn send(d: &Daemon, params: &ApproveParams, signer: WalletSigner, chain_id
     let request = TransactionRequest::default().from(from).to(to).input(data.into());
     let prepared = tx::prepare(d, request, chain_id, true, Default::default()).await.map_err(|e| e.message)?;
     let (prepared, _) = params.overrides.apply(&prepared)?;
+    if let (Some(balance), Some(cost)) = (prepared.balance, prepared.max_cost())
+        && cost > balance
+    {
+        return Err(format!(
+            "executor {from} has {} {} on {}, but gas can cost {} {}; fund it or choose a funded --execute account",
+            tx::eth(balance), prepared.symbol, prepared.chain_name, tx::eth(cost), prepared.symbol
+        ));
+    }
     if let Some(reason) = &prepared.simulation
         && !params.force
     {
+        if reason.contains("gas required exceeds allowance") || reason.contains("insufficient funds") {
+            let balance = prepared.balance.map(|b| format!(" ({} {})", tx::eth(b), prepared.symbol)).unwrap_or_default();
+            return Err(format!(
+                "gas estimation failed for executor {from}{balance} on {}: {reason}; check the executor's gas funds or choose a funded --execute account",
+                prepared.chain_name
+            ));
+        }
         return Err(format!("sending it fails to simulate ({reason}); approve with --force to send anyway"));
     }
     let raw = tx::sign(&prepared, signer).await?;
@@ -774,7 +820,7 @@ async fn execute_relay(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<B256, Str
 
 /// The dry run: the transaction, who has signed, which keystore owners can, and how it can be
 /// executed.
-async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
+async fn preview(d: &Daemon, ptx: &PreparedSafeTx, payer: Option<Value>) -> Value {
     let signers = default_signers(d, &ptx.owners, &ptx.signatures, ptx.threshold);
     let local: Vec<Value> = {
         let keyring = d.keyring.lock().unwrap();
@@ -807,16 +853,12 @@ async fn preview(d: &Daemon, ptx: &PreparedSafeTx) -> Value {
         }
     };
     let mut executors = vec![];
-    if let Ok(provider) = d.provider(ptx.chain_id) {
+    if let Some(payer) = payer {
+        executors.push(payer);
+    } else {
         for candidate in candidates {
-            let needs_password = d.keyring.lock().unwrap().needs_password(candidate);
-            if let Ok(balance) = provider.get_balance(candidate).await {
-                executors.push(json!({
-                    "address": candidate,
-                    "balance": format!("{} {}", tx::eth(balance), ptx.symbol),
-                    "funded": !balance.is_zero(),
-                    "needsPassword": needs_password,
-                }));
+            if let Ok(info) = executor_info(d, ptx, candidate).await {
+                executors.push(info);
             }
         }
     }
@@ -890,7 +932,12 @@ pub(super) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rpc = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route("/", axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
-            axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": "0x" }))
+            let result = match req["method"].as_str() {
+                Some("eth_getBalance") if req["params"][0] == json!(Address::repeat_byte(3)) => "0x1",
+                Some("eth_getBalance") => "0x0",
+                _ => "0x",
+            };
+            axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }))
         }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/safe-{}", uuid::Uuid::new_v4()));
@@ -939,14 +986,53 @@ pub(super) mod tests {
         let call = (Address::repeat_byte(4), U256::ZERO, Bytes::new(), CALL);
         let queued = d.safe_propose("test", 10, call, None, "safe send", None).await.unwrap();
         let id = queued["id"].as_u64().unwrap();
-        let params = serde_json::from_value(json!({
-            "id": id, "signers": [owner], "execute": payer,
+        let params = |dry_run: bool| serde_json::from_value(json!({
+            "id": id, "signers": [owner], "execute": payer, "dryRun": dry_run,
         })).unwrap();
-        let err = d.approve(params).await.unwrap_err();
+        let preview = d.approve(params(true)).await.unwrap();
+        assert_eq!(preview["safe"]["executors"][0]["needsPassword"], true);
+        let err = d.approve(params(false)).await.unwrap_err();
         assert_eq!(err.code, ControlError::LOCKED);
         let (item, _) = d.queue.get(id).unwrap();
         assert!(item.history.is_empty());
         assert!(d.state.lock().unwrap().safe_txs.is_empty());
+        std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn executor_checked_before_signing_and_failed_execution_keeps_visible_signatures() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let owner = signer.address();
+        let d = test_daemon(owner).await;
+        let empty = Address::repeat_byte(2);
+        let funded = Address::repeat_byte(3);
+        let accounts = [empty, funded].map(|address| crate::ledger::LedgerAccount { address, path: String::new() });
+        d.keyring.lock().unwrap().rescan(&[], None, &BTreeMap::new(), &accounts);
+        d.keyring.lock().unwrap().insert(vec![signer]);
+
+        // A future nonce fails after the signature is collected, before any broadcast.
+        let call = (Address::repeat_byte(4), U256::ZERO, Bytes::new(), CALL);
+        let queued = d.safe_propose("test", 10, call, Some(U256::from(1)), "safe send", None).await.unwrap();
+        let id = queued["id"].as_u64().unwrap();
+        let params = |from: Address, dry_run: bool| serde_json::from_value(json!({
+            "id": id, "signers": [owner], "execute": from, "dryRun": dry_run,
+        })).unwrap();
+        for dry_run in [true, false] {
+            let err = d.approve(params(empty, dry_run)).await.unwrap_err();
+            assert!(err.message.contains("0 ETH on optimism"), "{}", err.message);
+            assert!(d.state.lock().unwrap().safe_txs.is_empty());
+        }
+        let preview = d.approve(params(funded, true)).await.unwrap();
+        assert_eq!(preview["safe"]["executors"][0]["ledger"], true);
+        let err = d.approve(params(funded, false)).await.unwrap_err();
+        assert!(err.message.contains("before nonce 1"), "{}", err.message);
+        let (item, _) = d.queue.get(id).unwrap();
+        assert!(item.summary.contains("1/1 signed"));
+        assert!(item.details.contains(&("signed by".into(), owner.to_string())));
+        assert_eq!(item.data["signatures"].as_object().unwrap().len(), 1);
+        let retry = d.approve(params(funded, true)).await.unwrap();
+        assert_eq!(retry["safe"]["signed"], json!([owner]));
+        assert_eq!(retry["details"], json!(item.details));
         std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();
     }
 
