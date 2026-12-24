@@ -15,7 +15,7 @@ use crate::{
     control::Client,
     daemon::ControlError,
     ledger::Derivation,
-    queue::{Item, QueueEvent, now_secs},
+    queue::{Item, QueueEvent, QueueFilter, now_secs},
     rpc::origin_label,
     screen::{ChainResult, Outcome, Progress, RelayerOutcome, RelayerResult, Report, SafeOutcome, SafeSignature, Verdict},
     tx::FeeOverrides,
@@ -31,16 +31,24 @@ pub enum QueueCommand {
     },
     /// Show a request in full, with its decoded calldata or message. Without an id, pick one.
     Show {
-        id: Option<u64>,
+        /// A request ID, or an account to filter the picker.
+        #[arg(value_name = "ID|ACCOUNT")]
+        target: Option<QueueTarget>,
         #[arg(long)]
         json: bool,
     },
     /// Approve a request: sign it and answer the caller. Without an id, pick one interactively.
-    Approve(ApproveArgs),
+    Approve {
+        /// A request ID, or an account to filter the picker.
+        #[arg(value_name = "ID|ACCOUNT")]
+        target: Option<QueueTarget>,
+        #[command(flatten)]
+        args: ApproveArgs,
+    },
     /// Reject a request; the caller gets error 4001.
     Reject {
         id: Option<u64>,
-        /// Reject everything in the queue.
+        /// Reject every request matching the queue filters.
         #[arg(long, conflicts_with = "id")]
         all: bool,
     },
@@ -48,9 +56,26 @@ pub enum QueueCommand {
     Watch,
 }
 
+#[derive(Clone)]
+pub enum QueueTarget {
+    Id(u64),
+    Account(String),
+}
+
+impl std::str::FromStr for QueueTarget {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if input.bytes().all(|b| b.is_ascii_digit()) {
+            input.parse().map(Self::Id)
+        } else {
+            Ok(Self::Account(input.to_owned()))
+        }
+    }
+}
+
 #[derive(Args, Default)]
 pub struct ApproveArgs {
-    pub id: Option<u64>,
     /// EIP-1559 maxFeePerGas, e.g. `30gwei` (a bare number is gwei).
     #[arg(long, value_parser = parse_fee)]
     max_fee: Option<U256>,
@@ -89,8 +114,8 @@ pub struct ApproveArgs {
 }
 
 impl ApproveArgs {
-    pub fn new(id: u64, yes: bool) -> Self {
-        Self { id: Some(id), yes, ..Default::default() }
+    pub fn new(yes: bool) -> Self {
+        Self { yes, ..Default::default() }
     }
 }
 
@@ -456,47 +481,57 @@ pub async fn chain(paths: &Paths, origin: Option<&str>, chain: &str) -> Result<(
     Ok(())
 }
 
-pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
+async fn queue_filter(c: &mut Client, account: Option<&str>, chain: Option<&str>) -> Result<QueueFilter> {
+    Ok(QueueFilter {
+        account: match account {
+            Some(input) => Some(crate::safe::cli::account(c, input).await?),
+            None => None,
+        },
+        chain_id: match chain {
+            Some(chain) => Some(serde_json::from_value(c.call("resolve_chain", json!({ "chain": chain })).await.map_err(control)?)?),
+            None => None,
+        },
+    })
+}
+
+pub async fn queue(paths: &Paths, cmd: QueueCommand, account: Option<String>, chain: Option<String>) -> Result<()> {
     let mut c = client(paths).await?;
+    let filter = queue_filter(&mut c, account.as_deref(), chain.as_deref()).await?;
     match cmd {
         QueueCommand::List { json: as_json } => {
-            let items = c.call("queue_list", json!({})).await.map_err(control)?;
+            let items = list(&mut c, filter).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&items)?);
                 return Ok(());
             }
-            let items: Vec<Item> = serde_json::from_value(items)?;
             if items.is_empty() {
-                println!("queue is empty");
+                println!("{}", empty_queue(filter));
             } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                browse(&mut c, items).await?;
+                browse(&mut c, items, filter).await?;
             } else {
                 for item in &items {
                     print_header(item);
                 }
             }
         }
-        QueueCommand::Show { id, json: as_json } => {
-            let id = match id {
-                Some(id) => id,
-                None => match pick(&list(&mut c).await?, "Show which request?")? {
-                    Some(id) => id,
-                    None => return Ok(()),
-                },
-            };
-            let item = c.call("queue_show", json!({ "id": id })).await.map_err(control)?;
+        QueueCommand::Show { target, json: as_json } => {
+            let Some(item) = request(&mut c, target, filter, "Show which request?").await? else { return Ok(()) };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
                 return Ok(());
             }
-            print_item(&serde_json::from_value(item)?);
+            print_item(&item);
         }
-        QueueCommand::Approve(args) => approve(&mut c, args).await?,
+        QueueCommand::Approve { target, args } => {
+            if let Some(item) = request(&mut c, target, filter, "Approve which request?").await? {
+                approve_item(&mut c, &item, args).await?;
+            }
+        }
         QueueCommand::Reject { id, all } => {
             if id.is_none() && !all {
                 bail!("pass a request id or --all");
             }
-            let rejected = c.call("queue_reject", json!({ "id": id, "all": all })).await.map_err(control)?;
+            let rejected = reject(&mut c, id, all, filter).await?;
             for id in rejected.as_array().into_iter().flatten() {
                 println!("rejected #{id}");
             }
@@ -504,17 +539,25 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
         QueueCommand::Watch => {
             let items = c.call("queue_subscribe", json!({})).await.map_err(control)?;
             let items: Vec<Item> = serde_json::from_value(items)?;
-            for item in &items {
+            // Removal events carry only an ID, so remember the requests we showed.
+            let mut shown = std::collections::HashSet::new();
+            for item in items.iter().filter(|item| filter.matches(item)) {
+                shown.insert(item.id);
                 print_header(item);
             }
             loop {
                 let line = c.next_line().await.map_err(control)?;
                 match serde_json::from_str::<QueueEvent>(&line) {
-                    Ok(QueueEvent::Added { item }) => print_header(&item),
-                    Ok(QueueEvent::Updated { item }) => {
+                    Ok(QueueEvent::Added { item }) if filter.matches(&item) => {
+                        shown.insert(item.id);
+                        print_header(&item);
+                    }
+                    Ok(QueueEvent::Updated { item }) if filter.matches(&item) => {
+                        shown.insert(item.id);
                         println!("#{} updated: {}", item.id, item.history.last().cloned().unwrap_or_default())
                     }
-                    Ok(QueueEvent::Removed { id, reason }) => println!("#{id} {reason}"),
+                    Ok(QueueEvent::Removed { id, reason }) if shown.remove(&id) || filter.is_empty() => println!("#{id} {reason}"),
+                    Ok(_) => {}
                     Err(err) => tracing::warn!(%err, "unexpected event"),
                 }
             }
@@ -523,21 +566,56 @@ pub async fn queue(paths: &Paths, cmd: QueueCommand) -> Result<()> {
     Ok(())
 }
 
-async fn list(c: &mut Client) -> Result<Vec<Item>> {
-    Ok(serde_json::from_value(c.call("queue_list", json!({})).await.map_err(control)?)?)
+async fn list(c: &mut Client, filter: QueueFilter) -> Result<Vec<Item>> {
+    let mut items: Vec<Item> = serde_json::from_value(c.call("queue_list", json!({})).await.map_err(control)?)?;
+    items.retain(|item| filter.matches(item));
+    Ok(items)
+}
+
+fn empty_queue(filter: QueueFilter) -> &'static str {
+    if filter.is_empty() { "queue is empty" } else { "no queued requests match the filters" }
+}
+
+async fn get(c: &mut Client, id: u64, filter: QueueFilter) -> Result<Item> {
+    let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
+    if !filter.matches(&item) {
+        bail!("queued request #{id} doesn't match the filters");
+    }
+    Ok(item)
+}
+
+async fn request(c: &mut Client, target: Option<QueueTarget>, mut filter: QueueFilter, prompt: &str) -> Result<Option<Item>> {
+    if let Some(QueueTarget::Id(id)) = target {
+        return get(c, id, filter).await.map(Some);
+    }
+    if let Some(QueueTarget::Account(input)) = target {
+        if filter.account.is_some() {
+            bail!("give the account either positionally or with --account, not both");
+        }
+        filter.account = Some(crate::safe::cli::account(c, &input).await?);
+    }
+    let items = list(c, filter).await?;
+    if items.is_empty() {
+        bail!(empty_queue(filter));
+    }
+    let Some(id) = pick(&items, prompt)? else { return Ok(None) };
+    get(c, id, filter).await.map(Some)
+}
+
+async fn reject(c: &mut Client, id: Option<u64>, all: bool, filter: QueueFilter) -> Result<Value> {
+    // Older daemons ignore unknown parameters on queue_reject, including filters on --all.
+    let method = if filter.is_empty() { "queue_reject" } else { "queue_reject_filtered" };
+    c.call(method, json!({ "id": id, "all": all, "filter": filter })).await.map_err(control)
 }
 
 /// Lets the user pick a request; `None` if they pressed Esc or q.
 fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
-    if items.is_empty() {
-        bail!("queue is empty");
-    }
     if !std::io::stdin().is_terminal() {
         bail!("pass a request id when stdin isn't a terminal");
     }
     // dialoguer puts two columns of marker before each item.
     let labels: Vec<String> = items.iter()
-        .map(|i| fit(&format!("#{} {} — {}", i.id, origin_label(&i.origin), i.summary), 2))
+        .map(|i| fit(&format!("#{} {} {} — {}", i.id, chain_label(i), origin_label(&i.origin), i.summary), 2))
         .collect();
     let pick = dialoguer::Select::new().with_prompt(prompt).items(&labels).default(0).interact_opt()?;
     Ok(pick.map(|i| items[i].id))
@@ -545,12 +623,13 @@ fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
 
 /// Pick a request, see it in full, then approve, reject or go back, until the queue is empty or
 /// the user quits.
-async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
+async fn browse(c: &mut Client, mut items: Vec<Item>, filter: QueueFilter) -> Result<()> {
     loop {
         let Some(id) = pick(&items, "Open which request? (esc to quit)")? else { return Ok(()) };
         let outcome = async {
             let overrides = FeeOverrides::default();
-            let (item, preview) = show(c, id, &overrides).await?;
+            let item = get(c, id, filter).await?;
+            let preview = show(c, &item, &overrides).await?;
             println!();
             let action = dialoguer::Select::new()
                 .with_prompt(format!("#{id}"))
@@ -559,11 +638,11 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
                 .interact_opt()?;
             match action {
                 Some(0) if preview.get("safe").is_some() => {
-                    crate::safe::cli::submit(c, &item, &preview, &overrides, &ApproveArgs::new(id, false)).await
+                    crate::safe::cli::submit(c, &item, &preview, &overrides, &ApproveArgs::default()).await
                 }
                 Some(0) => submit(c, &item, &preview, &overrides, false).await,
                 Some(1) => {
-                    c.call("queue_reject", json!({ "id": id })).await.map_err(control)?;
+                    reject(c, Some(id), false, filter).await?;
                     println!("rejected #{id}");
                     Ok(())
                 }
@@ -574,7 +653,7 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
         if let Err(err) = outcome {
             eprintln!("error: {err:#}");
         }
-        items = list(c).await?;
+        items = list(c, filter).await?;
         if items.is_empty() {
             return Ok(());
         }
@@ -582,14 +661,13 @@ async fn browse(c: &mut Client, mut items: Vec<Item>) -> Result<()> {
     }
 }
 
-pub async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
-    let id = match args.id {
-        Some(id) => id,
-        None => match pick(&list(c).await?, "Approve which request?")? {
-            Some(id) => id,
-            None => return Ok(()),
-        },
-    };
+pub async fn approve(c: &mut Client, id: u64, args: ApproveArgs) -> Result<()> {
+    let item = get(c, id, QueueFilter::default()).await?;
+    approve_item(c, &item, args).await
+}
+
+async fn approve_item(c: &mut Client, item: &Item, args: ApproveArgs) -> Result<()> {
+    let id = item.id;
     let overrides = FeeOverrides {
         max_fee: args.max_fee,
         priority_fee: args.priority_fee,
@@ -597,10 +675,10 @@ pub async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
         gas_limit: args.gas_limit,
         blob_fee: args.blob_fee,
     };
-    let (item, preview) = show(c, id, &overrides).await?;
-    check_simulation(&item, &preview, args.force)?;
+    let preview = show(c, item, &overrides).await?;
+    check_simulation(item, &preview, args.force)?;
     if preview.get("safe").is_some() {
-        return crate::safe::cli::submit(c, &item, &preview, &overrides, &args).await;
+        return crate::safe::cli::submit(c, item, &preview, &overrides, &args).await;
     }
     if !args.yes {
         if !std::io::stdin().is_terminal() {
@@ -612,20 +690,19 @@ pub async fn approve(c: &mut Client, args: ApproveArgs) -> Result<()> {
             return Ok(());
         }
     }
-    submit(c, &item, &preview, &overrides, args.force).await
+    submit(c, item, &preview, &overrides, args.force).await
 }
 
 /// Prints a request as it would be approved: a transaction in its final form, with edits
-/// applied and any warnings. Returns the item and the dry-run preview.
-async fn show(c: &mut Client, id: u64, overrides: &FeeOverrides) -> Result<(Item, Value)> {
-    let item: Item = serde_json::from_value(c.call("queue_show", json!({ "id": id })).await.map_err(control)?)?;
+/// applied and any warnings. Returns the dry-run preview.
+async fn show(c: &mut Client, item: &Item, overrides: &FeeOverrides) -> Result<Value> {
     let preview = c
-        .call("queue_approve", json!({ "id": id, "overrides": overrides, "dryRun": true }))
+        .call("queue_approve", json!({ "id": item.id, "overrides": overrides, "dryRun": true }))
         .await
         .map_err(control)?;
     if preview.get("details").is_none() {
-        print_item(&item);
-        return Ok((item, preview));
+        print_item(item);
+        return Ok(preview);
     }
     let mut shown = item.clone();
     shown.details = serde_json::from_value(preview["details"].clone())?;
@@ -640,7 +717,7 @@ async fn show(c: &mut Client, id: u64, overrides: &FeeOverrides) -> Result<(Item
     for warning in preview["warnings"].as_array().into_iter().flatten() {
         println!("{}", style(format!("⚠ {}", warning.as_str().unwrap_or_default())).yellow());
     }
-    Ok((item, preview))
+    Ok(preview)
 }
 
 async fn submit(c: &mut Client, item: &Item, preview: &Value, overrides: &FeeOverrides, force: bool) -> Result<()> {
@@ -697,6 +774,10 @@ fn age(item: &Item) -> String {
     }
 }
 
+fn chain_label(item: &Item) -> String {
+    if item.chain.is_empty() { format!("chain {}", item.chain_id) } else { item.chain.clone() }
+}
+
 fn print_header(item: &Item) {
     let kind = serde_json::to_value(item.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let account = match (&item.account_name, item.account) {
@@ -704,7 +785,6 @@ fn print_header(item: &Item) {
         (None, Some(account)) => highlight(&account.to_string()),
         (None, None) => "-".into(),
     };
-    let chain = if item.chain.is_empty() { format!("chain {}", item.chain_id) } else { item.chain.clone() };
     let header = format!(
         "{} {} {}  {}  {}  {}  {}",
         style(format!("#{:<4}", item.id)).bold(),
@@ -712,7 +792,7 @@ fn print_header(item: &Item) {
         style(origin_label(&item.origin)).bold(),
         style(&item.method).dim(),
         account,
-        style(chain).dim(),
+        style(chain_label(item)).dim(),
         style(age(item)).dim(),
     );
     println!("{}", fit(&header, 0));
@@ -810,6 +890,90 @@ pub fn highlight(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_account_is_independent_of_the_executor_and_request_id() {
+        use crate::{Cli, Command};
+        use clap::Parser;
+
+        let parse = |args: &[&str]| Cli::try_parse_from(["rahakott", "queue"].into_iter().chain(args.iter().copied())).unwrap().command;
+        let Command::Queue {
+            command: Some(QueueCommand::Approve { target: Some(QueueTarget::Account(safe)), args }),
+            ..
+        } = parse(&["approve", "--execute", "personal-safe-deployer", "safe:personal-funds"]) else { panic!() };
+        assert_eq!(safe, "safe:personal-funds");
+        assert_eq!(args.execute.as_deref(), Some("personal-safe-deployer"));
+
+        let Command::Queue {
+            command: Some(QueueCommand::Approve { target: Some(QueueTarget::Id(42)), .. }),
+            account, chain,
+        } = parse(&["--chain", "10", "approve", "42", "--account", "safe:funds"]) else { panic!() };
+        assert_eq!(account.as_deref(), Some("safe:funds"));
+        assert_eq!(chain.as_deref(), Some("10"));
+        assert!(matches!(parse(&["show", "safe:funds"]), Command::Queue {
+            command: Some(QueueCommand::Show { target: Some(QueueTarget::Account(_)), .. }), ..
+        }));
+    }
+
+    #[tokio::test]
+    async fn queue_filters_scope_picking_explicit_ids_and_bulk_rejection() {
+        use crate::{
+            config::Config,
+            daemon::Daemon,
+            queue::{Kind, NewItem, Payload},
+            safe::account::SafeAccount,
+        };
+        use alloy::primitives::Address;
+
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-queue-filter");
+        let config = Config {
+            offline: true,
+            foundry_keystores: vec![],
+            frame_signers: Some(home.join("frame")),
+            ..Default::default()
+        };
+        let d = Daemon::new(config, Paths::new(Some(home)).unwrap()).unwrap();
+        let safe = Address::repeat_byte(1);
+        let owner = Address::repeat_byte(2);
+        d.state.lock().unwrap().safes.insert(safe, SafeAccount {
+            name: Some("funds".into()), owners: vec![owner], threshold: 1,
+            version: "1.4.1".into(), config: None, chains: Default::default(),
+        });
+        let push = |account, chain_id| d.queue.push(NewItem {
+            kind: Kind::Extension,
+            origin: "test".into(),
+            method: "connect".into(),
+            account,
+            chain_id,
+            summary: String::new(),
+            details: vec![],
+            data: Value::Null,
+            payload: Payload::Extension { id: "test".into() },
+            dedupe: None,
+        }, d.chain_label(chain_id), None).id;
+        let eth = push(Some(safe), 1);
+        let op = push(Some(safe), 10);
+        let other = push(Some(owner), 10);
+        let unscoped = push(None, 10);
+
+        let mut c = Client::for_test(d.clone());
+        let filter = queue_filter(&mut c, Some("safe:funds"), Some("optimism")).await.unwrap();
+        let items = list(&mut c, filter).await.unwrap();
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [op]);
+        assert!(get(&mut c, other, filter).await.is_err());
+        assert!(get(&mut c, eth, filter).await.is_err());
+        assert!(reject(&mut c, Some(other), false, filter).await.is_err());
+        assert!(reject(&mut c, Some(eth), false, filter).await.is_err());
+        assert_eq!(reject(&mut c, None, true, filter).await.unwrap(), json!([op]));
+        assert_eq!(d.queue.ids(QueueFilter::default()), [eth, other, unscoped]);
+
+        let chain = queue_filter(&mut c, None, Some("10")).await.unwrap();
+        let err = request(&mut c, Some(QueueTarget::Account("safe:funds".into())), chain, "Pick").await.unwrap_err();
+        assert!(err.to_string().contains("no queued requests"));
+        let account = queue_filter(&mut c, Some("safe:funds"), None).await.unwrap();
+        assert_eq!(reject(&mut c, None, true, account).await.unwrap(), json!([eth]));
+        assert_eq!(d.queue.ids(QueueFilter::default()), [other, unscoped]);
+    }
 
     #[test]
     fn connection_arguments() {

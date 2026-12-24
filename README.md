@@ -55,6 +55,27 @@ rahakott disconnect app.example.org
 ```
 
 Run `rahakott queue list` to inspect, approve or reject requests.
+Use `--account` to filter by address, Safe or keystore name, Ledger label or
+ENS name. Combine it with `--chain` (name or ID) to narrow the results further.
+
+```sh
+rahakott queue --account safe:personal-funds
+rahakott queue list --account safe:personal-funds --chain 10 --json
+rahakott queue watch --account safe:personal-funds
+```
+
+`show` and `approve` also accept an account in place of a numeric request ID
+to open a filtered picker. Both commands below pick a request for the same
+Safe and use `personal-safe-deployer` to pay for execution:
+
+```sh
+rahakott queue approve --execute personal-safe-deployer safe:personal-funds
+rahakott queue approve --execute personal-safe-deployer --account safe:personal-funds
+```
+
+An explicit ID must match any filters you pass. `queue reject --all` only
+rejects matching requests when filtered.
+
 If a signer or the gas payer named by `--execute` is locked, `queue approve`
 asks for its keystore password and unlocks it for that approval only.
 

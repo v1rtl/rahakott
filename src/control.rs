@@ -18,6 +18,7 @@ use crate::{
     assets,
     daemon::{ApproveParams, ControlError, Daemon},
     ledger::LedgerAccount,
+    queue::QueueFilter,
     rpc::CLIENT_VERSION,
     safe::deploy::SafeConfig,
     screen,
@@ -175,10 +176,13 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
         address: Address,
     }
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Reject {
         id: Option<u64>,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        filter: QueueFilter,
     }
 
     let p = &req.params;
@@ -510,6 +514,10 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
             }
             d.safe_proposer_remove(&target, proposer, chains, by, password, dry_run).await
         }
+        "resolve_chain" => {
+            let chain: String = param(&p["chain"])?;
+            Ok(json!(d.resolve_chain(&chain)?))
+        }
         "queue_list" => Ok(json!(d.queue.list())),
         "queue_show" => {
             let Id { id } = param(p)?;
@@ -520,11 +528,17 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
             let params: ApproveParams = param(p)?;
             d.approve(params).await
         }
-        "queue_reject" => {
-            let Reject { id, all } = param(p)?;
+        "queue_reject" | "queue_reject_filtered" => {
+            let Reject { id, all, filter } = param(p)?;
+            if req.method == "queue_reject_filtered" && filter.is_empty() {
+                return Err(ControlError::new("expected an account or chain filter"));
+            }
             let ids = match (id, all) {
+                (Some(id), false) if !filter.is_empty() && !d.queue.ids(filter).contains(&id) => {
+                    return Err(ControlError::new(format!("no queued request #{id} matches the filters")));
+                }
                 (Some(id), false) => vec![id],
-                (None, true) => d.queue.ids(),
+                (None, true) => d.queue.ids(filter),
                 _ => return Err(ControlError::new("pass either an id or --all")),
             };
             let rejected: Vec<u64> = ids.into_iter().filter(|id| d.reject(*id)).collect();
@@ -550,8 +564,19 @@ impl Client {
         let stream = UnixStream::connect(path).await.with_context(|| {
             format!("can't reach the daemon at {} — start it with `rahakott daemon`", path.display())
         })?;
+        Ok(Self::from_stream(stream))
+    }
+
+    #[cfg(test)]
+    pub fn for_test(d: Arc<Daemon>) -> Self {
+        let (server, stream) = UnixStream::pair().unwrap();
+        tokio::spawn(client(d, server));
+        Self::from_stream(stream)
+    }
+
+    fn from_stream(stream: UnixStream) -> Self {
         let (read, write) = stream.into_split();
-        Ok(Self { lines: BufReader::new(read).lines(), write })
+        Self { lines: BufReader::new(read).lines(), write }
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ControlError> {

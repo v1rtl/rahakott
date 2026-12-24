@@ -245,8 +245,8 @@ pub struct SafeApproveArgs {
 }
 
 impl SafeApproveArgs {
-    fn for_id(self, id: u64) -> ApproveArgs {
-        let mut args = ApproveArgs::new(id, self.yes);
+    fn into_args(self) -> ApproveArgs {
+        let mut args = ApproveArgs::new(self.yes);
         args.sign_with = self.sign_with;
         args.execute = self.execute;
         args.no_execute = self.no_execute;
@@ -383,11 +383,11 @@ pub async fn run(paths: &Paths, cmd: SafeCommand) -> Result<()> {
         SafeCommand::Send { target, chain, to, value, data, nonce, approve } => {
             let params = json!({ "target": target, "chain": chain, "to": to, "value": value.unwrap_or_default(), "data": data.unwrap_or_default(), "nonce": nonce });
             let queued = call(&mut c, "safe_send", params).await?;
-            cli::approve(&mut c, approve.for_id(queued["id"].as_u64().unwrap_or_default())).await
+            cli::approve(&mut c, queued["id"].as_u64().unwrap_or_default(), approve.into_args()).await
         }
         SafeCommand::Reject { target, chain, nonce, approve } => {
             let queued = call(&mut c, "safe_send", json!({ "target": target, "chain": chain, "nonce": nonce })).await?;
-            cli::approve(&mut c, approve.for_id(queued["id"].as_u64().unwrap_or_default())).await
+            cli::approve(&mut c, queued["id"].as_u64().unwrap_or_default(), approve.into_args()).await
         }
         SafeCommand::Proposer { command } => proposer(&mut c, command).await,
         SafeCommand::Queue { target, chains, json: as_json } => {
@@ -480,10 +480,10 @@ async fn proposer(c: &mut Client, command: ProposerCommand) -> Result<()> {
                 "data": data.unwrap_or_default(), "nonce": nonce, "proposer": from,
             });
             let queued = call(c, "safe_send", params).await?;
-            let mut args = ApproveArgs::new(queued["id"].as_u64().unwrap_or_default(), yes);
+            let mut args = ApproveArgs::new(yes);
             args.propose_as = Some(from.to_string());
             args.force = force;
-            cli::approve(c, args).await?;
+            cli::approve(c, queued["id"].as_u64().unwrap_or_default(), args).await?;
         }
     }
     Ok(())
@@ -530,8 +530,8 @@ async fn local_accounts(c: &mut Client) -> Result<Vec<(Address, String)>> {
     Ok(out)
 }
 
-/// An address, an ENS name, or a keystore account by name.
-async fn account(c: &mut Client, input: &str) -> Result<Address> {
+/// An address, ENS name, or local account label (including Safes).
+pub(crate) async fn account(c: &mut Client, input: &str) -> Result<Address> {
     if let Ok(address) = input.parse() {
         return Ok(address);
     }
@@ -546,6 +546,7 @@ async fn account(c: &mut Client, input: &str) -> Result<Address> {
     match by_unit.as_slice() {
         [address] => Ok(*address),
         [_, _, ..] => bail!("`{input}` holds more than one account; give the address"),
+        [] if !crate::ens::is_name(input) => bail!("no account matches `{input}`; check `rahakott accounts` or give an address"),
         [] => {
             let resolved = call(c, "resolve", json!({ "input": input })).await?;
             Ok(serde_json::from_value(resolved["address"].clone())?)
@@ -747,7 +748,7 @@ async fn deploy(c: &mut Client, target: &str, chain: &str, from: Option<Address>
     }
     let id = deployed["id"].as_u64().ok_or_else(|| anyhow::anyhow!("the daemon didn't queue the deployment"))?;
     println!();
-    cli::approve(c, ApproveArgs::new(id, yes)).await
+    cli::approve(c, id, ApproveArgs::new(yes)).await
 }
 
 async fn pick_owners(c: &mut Client, locals: &[(Address, String)], owners: &mut Vec<(Address, String)>) -> Result<()> {
