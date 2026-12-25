@@ -95,9 +95,8 @@ pub enum SafeCommand {
         #[command(flatten)]
         approve: SafeApproveArgs,
     },
-    /// List the transactions waiting in a Safe's queue, from the Transaction Service and those
-    /// rahakott holds: what they do, who signed and who's still needed. Unlike `rahakott queue`,
-    /// it includes those no keystore owner here can sign.
+    /// Refresh the approval queue for this Safe and list all waiting transactions, including
+    /// those not yet ready to sign or execute here.
     Queue {
         target: String,
         /// Only this chain, by ID or name. Repeat for each; by default every chain of the Safe.

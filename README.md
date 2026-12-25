@@ -77,6 +77,11 @@ rahakott queue approve --execute gas-payer --account safe:treasury
 An explicit ID must match any filters you pass. `queue reject --all` only
 rejects matching requests when filtered.
 
+`rahakott safe queue safe:treasury --chain optimism` refreshes the approval
+queue for that Safe and chain before listing proposals. Entries you can sign
+or execute show their `rahakott queue` IDs. On startup the daemon checks
+locally held proposals before polling the Safe Transaction Service.
+
 For Safe transactions, the account named by `--execute` pays gas on the
 request's chain. Use `--no-execute` to collect signatures without sending.
 If a signer or the gas payer is locked, `queue approve` asks for its keystore

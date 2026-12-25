@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 
 use super::{
     account::{self, SafeAccount},
-    api::MultisigTx,
     contracts::ISafe,
     deploy::Deployer,
     inspect::{self, SafeExec, SafeSignature},
@@ -114,9 +113,20 @@ pub async fn enqueue(
     };
     let (to, value, data, operation) = call;
     let tx = SafeTx::new(to, value, data, operation, nonce);
-    let mut prepared = finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), BTreeMap::new(), false, origin).await?;
+    // A new request may already be proposed. Queue refreshes have the service snapshot
+    // already and mustn't retry a rate-limited service for each local transaction.
+    let hash = tx.hash(chain_id, safe);
+    let mut proposed = false;
+    let mut signatures = BTreeMap::new();
+    if deployed
+        && let Some(service) = d.safe_services.tx_service(chain_id)
+        && let Ok(known) = service.transaction(hash).await
+    {
+        proposed = true;
+        signatures = safe_tx::confirmations(hash, &owners, &known.confirmations);
+    }
+    let mut prepared = finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), signatures, proposed, origin).await?;
     prepared.proposer = proposer;
-    let hash = prepared.hash;
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
     let waiter = d.push(NewItem {
@@ -134,17 +144,8 @@ pub async fn enqueue(
     Ok((waiter, hash))
 }
 
-/// Prepares a transaction from the Safe's queue on the Transaction Service.
-pub async fn from_queued(d: &Daemon, safe: Address, chain_id: u64, queued: &MultisigTx) -> Result<PreparedSafeTx, RpcError> {
-    let account = d.safe(safe).ok_or_else(|| RpcError::invalid_params(format!("{safe} isn't a known Safe")))?;
-    let (owners, threshold, _, deployed) = state_on(d, &account, safe, chain_id).await?;
-    let tx = queued.safe_tx();
-    let signatures = safe_tx::confirmations(tx.hash(chain_id, safe), &owners, &queued.confirmations);
-    finish(d, &account, safe, chain_id, tx, (owners, threshold, deployed), signatures, true, "safe").await
-}
-
-/// Prepares a transaction rahakott holds the signatures of.
-pub async fn from_pending(d: &Daemon, pending: &PendingSafeTx) -> Result<PreparedSafeTx, RpcError> {
+/// Prepares the merged service and local snapshot for approval.
+pub async fn from_pending(d: &Daemon, pending: &PendingSafeTx, proposed: bool) -> Result<PreparedSafeTx, RpcError> {
     let account = d.safe(pending.safe).ok_or_else(|| RpcError::invalid_params(format!("{} isn't a known Safe", pending.safe)))?;
     let (owners, threshold, _, deployed) = state_on(d, &account, pending.safe, pending.chain_id).await?;
     finish(
@@ -155,7 +156,7 @@ pub async fn from_pending(d: &Daemon, pending: &PendingSafeTx) -> Result<Prepare
         pending.tx.clone(),
         (owners, threshold, deployed),
         pending.signatures.clone(),
-        false,
+        proposed,
         &pending.origin,
     )
     .await
@@ -218,7 +219,7 @@ async fn finish(
     tx: SafeTx,
     (owners, threshold, deployed): (Vec<Address>, u64, bool),
     mut signatures: BTreeMap<Address, Bytes>,
-    mut proposed: bool,
+    proposed: bool,
     origin: &str,
 ) -> Result<PreparedSafeTx, RpcError> {
     let chain = d.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
@@ -245,14 +246,6 @@ async fn finish(
         {
             return Err(RpcError::internal(format!("the Safe hashes this transaction to {on_chain}, not {hash}")));
         }
-    }
-    if !proposed
-        && deployed
-        && let Some(service) = d.safe_services.tx_service(chain_id)
-        && let Ok(known) = service.transaction(hash).await
-    {
-        proposed = true;
-        signatures.extend(safe_tx::confirmations(hash, &owners, &known.confirmations));
     }
     if let Some(pending) = d.state.lock().unwrap().safe_txs.get(&hash) {
         for (owner, signature) in &pending.signatures {

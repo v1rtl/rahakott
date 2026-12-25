@@ -4,7 +4,7 @@
 //! `safe_queue` lists every waiting transaction, signable here or not.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 
 use super::{
     account::{self, ChainState, SafeAccount},
+    api::TxService,
     inspect::{self, SafeSignature},
-    multisig::{self, PreparedSafeTx},
-    tx::{self as safe_tx, SafeTx},
+    multisig::{self, PendingSafeTx, PreparedSafeTx},
+    tx as safe_tx,
 };
 use crate::{
     daemon::{ControlError, Daemon},
@@ -27,9 +28,18 @@ use crate::{
 
 pub async fn track(d: Arc<Daemon>) {
     let interval = Duration::from_secs(d.config.safe_poll_secs.max(10));
-    let mut missing = HashSet::new();
+    // Restore actionable local transactions before any service requests or retries.
+    let held: BTreeSet<_> = d.state.lock().unwrap().safe_txs.values().map(|p| (p.safe, p.chain_id)).collect();
+    for (safe, chain_id) in held {
+        if let Some(account) = d.safe(safe)
+            && account.chains.contains_key(&chain_id)
+            && let Err(err) = d.refresh_chain(safe, &account, chain_id, None).await
+        {
+            tracing::debug!(%safe, chain_id, error = err.message, "restoring local Safe queue");
+        }
+    }
     loop {
-        sync(&d, &mut missing).await;
+        sync(&d).await;
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = d.safe_refresh.notified() => {}
@@ -37,130 +47,35 @@ pub async fn track(d: Arc<Daemon>) {
     }
 }
 
-/// A Safe transaction as the sync sees it before preparing it for the queue.
-struct Candidate {
-    hash: B256,
+struct Snapshot {
     nonce: U256,
-    signed: BTreeSet<Address>,
+    threshold: u64,
+    owners: Vec<Address>,
+    deployed: bool,
+    waiting: BTreeMap<B256, Waiting>,
+    queue_unavailable: bool,
+    errors: Vec<String>,
 }
 
-async fn sync(d: &Arc<Daemon>, missing: &mut HashSet<u64>) {
-    // Reconcile only the IDs present before polling. A nonce can have several competing proposals.
-    let mut previous = HashMap::new();
+async fn sync(d: &Daemon) {
+    let safes = d.safes();
+    let known = |safe: Address, chain_id: u64| safes.get(&safe).is_some_and(|s| s.chains.contains_key(&chain_id));
     for (id, tx) in d.queue.safe_queued() {
-        previous.entry((tx.safe, tx.chain_id)).or_insert_with(BTreeMap::new).insert(tx.hash, (id, tx));
-    }
-    let last_missing = std::mem::take(missing);
-    for (safe, account) in d.safes() {
-        for (&chain_id, &state) in &account.chains {
-            let mut existing = previous.remove(&(safe, chain_id)).unwrap_or_default();
-            let on_chain = match account::read(d, chain_id, safe).await {
-                // An RPC behind the deployment isn't evidence the queue is empty.
-                Ok(None) if state == ChainState::Deployed => continue,
-                Ok(on_chain) => on_chain,
-                Err(err) => {
-                    tracing::debug!(%safe, chain_id, err, "safe sync");
-                    continue;
-                }
-            };
-            let (nonce, threshold, owners) = match &on_chain {
-                Some(c) => (U256::from(c.nonce), c.threshold, c.owners.clone()),
-                None => (U256::ZERO, account.threshold, account.owners.clone()),
-            };
-            if on_chain.is_some() && state == ChainState::Counterfactual {
-                d.mark_deployed(safe, chain_id);
-            }
-
-            let mut queued = vec![];
-            let mut incomplete = false;
-            if on_chain.is_some()
-                && let Some(service) = d.safe_services.background_tx_service(chain_id)
-            {
-                match service.queued(safe, nonce).await {
-                    Ok(txs) => queued = txs,
-                    Err(err) => {
-                        tracing::debug!(%safe, chain_id, err, "safe queue");
-                        incomplete = true;
-                    }
-                }
-            }
-            let pending: Vec<_> = {
-                let mut state = d.state.lock().unwrap();
-                let before = state.safe_txs.len();
-                // Below the Safe's nonce, a transaction was executed or replaced.
-                state.safe_txs.retain(|_, p| !(p.safe == safe && p.chain_id == chain_id && p.tx.nonce < nonce));
-                let pruned = state.safe_txs.len() != before;
-                let pending = state.safe_txs.values().filter(|p| p.safe == safe && p.chain_id == chain_id).cloned().collect();
-                drop(state);
-                if pruned {
-                    d.save_state();
-                }
-                pending
-            };
-
-            let mut candidates: BTreeMap<B256, (Candidate, Source)> = BTreeMap::new();
-            for t in queued {
-                if t.safe != safe || t.is_executed || t.nonce < nonce {
-                    continue;
-                }
-                let hash = t.safe_tx().hash(chain_id, safe);
-                let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
-                candidates.insert(hash, (Candidate { hash, nonce: t.nonce, signed }, Source::Service(t)));
-            }
-            for p in pending {
-                let hash = p.tx.hash(chain_id, safe);
-                let signed = local_signatures(&p, hash, &owners);
-                match candidates.get_mut(&hash) {
-                    Some((c, _)) => c.signed.extend(signed),
-                    None => {
-                        candidates.insert(hash, (Candidate { hash, nonce: p.tx.nonce, signed }, Source::Local(p)));
-                    }
-                }
-            }
-
-            let local: Vec<Address> = {
-                let keyring = d.keyring.lock().unwrap();
-                owners.iter().copied().filter(|o| keyring.contains(*o)).collect()
-            };
-            for (hash, (candidate, source)) in candidates {
-                let old = existing.remove(&hash);
-                if execution_pending(d, chain_id, hash).await {
-                    if let Some((id, _)) = old {
-                        retire(d, id, "execution pending");
-                    }
-                    continue;
-                }
-                let can_sign = candidate.signed.len() < threshold as usize
-                    && local.iter().any(|o| !candidate.signed.contains(o));
-                let ready = candidate.signed.len() >= threshold as usize && candidate.nonce == nonce;
-                if !(can_sign || ready) || still_dismissed(d, hash, &candidate.signed, ready) {
-                    if !incomplete && let Some((id, _)) = old {
-                        retire(d, id, "no longer signable or ready to execute");
-                    }
-                    continue;
-                }
-                if let Err(err) = offer(d, safe, chain_id, &candidate, source, old).await {
-                    tracing::debug!(%safe, chain_id, %hash, error = err.message, "safe transaction not queued");
-                }
-            }
-            for (id, tx) in existing.into_values() {
-                if tx.tx.nonce < nonce {
-                    retire(d, id, "executed or replaced");
-                } else if !incomplete {
-                    // The service can omit a proposal for a poll while indexing it. Only
-                    // treat absence as deletion after two complete reads with an unused nonce.
-                    if tx.proposed && !last_missing.contains(&id) {
-                        missing.insert(id);
-                    } else {
-                        retire(d, id, "no longer in the Safe queue");
-                    }
-                }
-            }
+        if !known(tx.safe, tx.chain_id) {
+            retire(d, id, "Safe or chain removed");
         }
     }
-
-    for (id, _) in previous.into_values().flat_map(BTreeMap::into_values) {
-        retire(d, id, "Safe or chain removed");
+    d.safe_sync_locks.lock().unwrap().retain(|&(safe, chain), lock| known(safe, chain) || Arc::strong_count(lock) > 1);
+    for (safe, account) in safes {
+        for &chain_id in account.chains.keys() {
+            let service = d.safe_services.background_tx_service(chain_id);
+            match d.refresh_chain(safe, &account, chain_id, service).await {
+                Ok(snapshot) => for err in snapshot.errors {
+                    tracing::debug!(%safe, chain_id, err, "safe queue");
+                },
+                Err(err) => tracing::debug!(%safe, chain_id, error = err.message, "safe sync"),
+            }
+        }
     }
 }
 
@@ -189,15 +104,6 @@ async fn execution_pending(d: &Daemon, chain_id: u64, hash: B256) -> bool {
     submissions.contains_key(&hash)
 }
 
-fn local_signatures(p: &multisig::PendingSafeTx, hash: B256, owners: &[Address]) -> BTreeSet<Address> {
-    p.signatures.iter().filter_map(|(&owner, sig)| safe_tx::valid_signature(hash, owners, owner, sig).then_some(owner)).collect()
-}
-
-enum Source {
-    Service(super::api::MultisigTx),
-    Local(multisig::PendingSafeTx),
-}
-
 /// Whether a transaction rejected from the queue stays hidden: it does until it's ready to
 /// execute or signed by an owner who hadn't signed it yet when it was rejected.
 fn still_dismissed(d: &Daemon, hash: B256, signed: &BTreeSet<Address>, ready: bool) -> bool {
@@ -212,8 +118,7 @@ fn still_dismissed(d: &Daemon, hash: B256, signed: &BTreeSet<Address>, ready: bo
 
 /// A Safe transaction waiting on one chain, from the Transaction Service or held by rahakott.
 struct Waiting {
-    tx: SafeTx,
-    signed: BTreeSet<Address>,
+    pending: PendingSafeTx,
     proposed: bool,
     held: bool,
     /// The hash the Transaction Service gave, when it isn't the one the fields hash to.
@@ -235,9 +140,9 @@ impl Daemon {
         let mut errors = vec![];
         for (chain_id, result) in chains.iter().zip(results) {
             match result {
-                Ok((queue, error)) => {
+                Ok((queue, issues)) => {
                     queues.push(queue);
-                    errors.extend(error.map(|e| format!("{}: {e}", self.chain_label(*chain_id))));
+                    errors.extend(issues.into_iter().map(|e| format!("{}: {e}", self.chain_label(*chain_id))));
                 }
                 Err(err) => errors.push(format!("{}: {}", self.chain_label(*chain_id), err.message)),
             }
@@ -245,20 +150,33 @@ impl Daemon {
         Ok(json!({ "address": address, "label": safe.label(address), "chains": queues, "errors": errors }))
     }
 
-    /// One chain's queue, and why the Transaction Service couldn't be read if it couldn't.
-    async fn chain_queue(&self, safe: Address, account: &SafeAccount, chain_id: u64) -> Result<(Value, Option<String>), ControlError> {
-        let chain = self.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
-        let provider = self.provider(chain_id)?;
+    /// Polling and `safe queue` reconcile the same snapshot before exposing approval IDs.
+    async fn refresh_chain(
+        &self, safe: Address, account: &SafeAccount, chain_id: u64, service: Option<TxService<'_>>,
+    ) -> Result<Snapshot, ControlError> {
+        let lock = self.safe_sync_locks.lock().unwrap().entry((safe, chain_id)).or_default().clone();
+        let mut missing = lock.lock().await;
+        // Only reconcile IDs present before polling. A nonce can have competing proposals.
+        let mut existing: BTreeMap<_, _> = self.queue.safe_queued().into_iter()
+            .filter(|(_, tx)| tx.safe == safe && tx.chain_id == chain_id)
+            .map(|(id, tx)| (tx.hash, (id, tx))).collect();
         let on_chain = account::read(self, chain_id, safe).await?;
+        // An RPC behind the deployment isn't evidence the queue is empty.
+        if on_chain.is_none() && account.chains.get(&chain_id) == Some(&ChainState::Deployed) {
+            return Err(ControlError::new(format!("RPC returned no code for deployed Safe {safe}")));
+        }
+        if on_chain.is_some() && account.chains.get(&chain_id) == Some(&ChainState::Counterfactual) {
+            self.mark_deployed(safe, chain_id);
+        }
         let (nonce, threshold, owners) = match &on_chain {
             Some(c) => (U256::from(c.nonce), c.threshold, c.owners.clone()),
             None => (U256::ZERO, account.threshold, account.owners.clone()),
         };
 
         let mut waiting: BTreeMap<B256, Waiting> = BTreeMap::new();
-        let mut error = None;
+        let mut errors = vec![];
         if on_chain.is_some()
-            && let Some(service) = self.safe_services.tx_service(chain_id)
+            && let Some(service) = &service
         {
             match service.queued(safe, nonce).await {
                 Ok(txs) => {
@@ -268,46 +186,97 @@ impl Daemon {
                         }
                         let tx = t.safe_tx();
                         let hash = tx.hash(chain_id, safe);
-                        let signed = safe_tx::confirmations(hash, &owners, &t.confirmations).into_keys().collect();
+                        let signatures = safe_tx::confirmations(hash, &owners, &t.confirmations);
                         let claimed = (hash != t.safe_tx_hash).then_some(t.safe_tx_hash);
-                        waiting.insert(hash, Waiting { tx, signed, proposed: true, held: false, claimed });
+                        let pending = PendingSafeTx { safe, chain_id, tx, signatures, origin: "safe".into() };
+                        waiting.insert(hash, Waiting { pending, proposed: true, held: false, claimed });
                     }
                 }
-                Err(err) => error = Some(err),
+                Err(err) => errors.push(err),
             }
         }
-        let held: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .safe_txs
-            .values()
-            .filter(|p| p.safe == safe && p.chain_id == chain_id && p.tx.nonce >= nonce)
-            .cloned()
-            .collect();
-        for p in held {
+        let queue_unavailable = !errors.is_empty();
+        let complete = on_chain.is_none() || (service.is_some() && !queue_unavailable);
+        let (held, pruned) = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.safe_txs.len();
+            state.safe_txs.retain(|_, p| !(p.safe == safe && p.chain_id == chain_id && p.tx.nonce < nonce));
+            let held: Vec<_> = state.safe_txs.values().filter(|p| p.safe == safe && p.chain_id == chain_id).cloned().collect();
+            (held, state.safe_txs.len() != before)
+        };
+        if pruned {
+            self.save_state();
+        }
+        for mut p in held {
             let hash = p.tx.hash(chain_id, safe);
-            let entry = waiting.entry(hash).or_insert_with(|| Waiting {
-                tx: p.tx.clone(),
-                signed: BTreeSet::new(),
-                proposed: false,
-                held: true,
-                claimed: None,
-            });
-            entry.held = true;
-            entry.signed.extend(local_signatures(&p, hash, &owners));
+            p.signatures.retain(|owner, sig| safe_tx::valid_signature(hash, &owners, *owner, sig));
+            if let Some(entry) = waiting.get_mut(&hash) {
+                entry.held = true;
+                entry.pending.signatures.extend(p.signatures);
+            } else {
+                waiting.insert(hash, Waiting { pending: p, proposed: false, held: true, claimed: None });
+            }
         }
 
+        // Local-only refreshes don't count as reads of the service queue.
+        let last_missing = complete.then(|| std::mem::take(&mut *missing));
+        let local: Vec<Address> = {
+            let keyring = self.keyring.lock().unwrap();
+            owners.iter().copied().filter(|o| keyring.contains(*o)).collect()
+        };
+        for (&hash, w) in &waiting {
+            let old = existing.remove(&hash);
+            if execution_pending(self, chain_id, hash).await {
+                if let Some((id, _)) = old {
+                    retire(self, id, "execution pending");
+                }
+                continue;
+            }
+            let signed: BTreeSet<_> = w.pending.signatures.keys().copied().collect();
+            let can_sign = signed.len() < threshold as usize && local.iter().any(|o| !signed.contains(o));
+            let ready = signed.len() >= threshold as usize && w.pending.tx.nonce == nonce;
+            if !(can_sign || ready) || still_dismissed(self, hash, &signed, ready) {
+                if complete && let Some((id, _)) = old {
+                    retire(self, id, "no longer signable or ready to execute");
+                }
+                continue;
+            }
+            if let Err(err) = offer(self, hash, w, old).await {
+                errors.push(format!("couldn't queue {hash}: {}", err.message));
+            }
+        }
+        for (id, tx) in existing.into_values() {
+            if tx.tx.nonce < nonce {
+                retire(self, id, "executed or replaced");
+            } else if let Some(last_missing) = &last_missing {
+                // Allow the service to omit a proposal for one poll while indexing it.
+                if tx.proposed && !last_missing.contains(&id) {
+                    missing.insert(id);
+                } else {
+                    retire(self, id, "no longer in the Safe queue");
+                }
+            }
+        }
+        Ok(Snapshot { nonce, threshold, owners, deployed: on_chain.is_some(), waiting, queue_unavailable, errors })
+    }
+
+    async fn chain_queue(&self, safe: Address, account: &SafeAccount, chain_id: u64) -> Result<(Value, Vec<String>), ControlError> {
+        let chain = self.chain(chain_id).ok_or_else(|| RpcError::unknown_chain(chain_id))?;
+        let provider = self.provider(chain_id)?;
+        let service = self.safe_services.tx_service(chain_id);
+        let Snapshot { nonce, threshold, owners, deployed, waiting, queue_unavailable, errors } =
+            self.refresh_chain(safe, account, chain_id, service).await?;
         let queued = self.queue.list();
         let mut txs = vec![];
         for (hash, w) in waiting {
-            let signed: Vec<Address> = owners.iter().copied().filter(|o| w.signed.contains(o)).collect();
+            let tx = &w.pending.tx;
+            let signed: Vec<Address> = owners.iter().copied().filter(|o| w.pending.signatures.contains_key(o)).collect();
             let missing: Vec<Address> = owners.iter().copied().filter(|o| !signed.contains(o)).collect();
             let local: Vec<Address> = {
                 let keyring = self.keyring.lock().unwrap();
                 missing.iter().copied().filter(|o| keyring.contains(*o)).collect()
             };
-            let ready = signed.len() >= threshold as usize && w.tx.nonce == nonce;
+            let ready = signed.len() >= threshold as usize && tx.nonce == nonce;
             let queue_id = queued
                 .iter()
                 .find(|i| {
@@ -316,7 +285,7 @@ impl Daemon {
                 })
                 .map(|i| i.id);
 
-            let mut view = inspect::describe(self, &provider, chain_id, &w.tx, Some(threshold), Some(&owners)).await;
+            let mut view = inspect::describe(self, &provider, chain_id, tx, Some(threshold), Some(&owners)).await;
             view.hash = Some(hash);
             view.signatures = signed.iter().map(|o| SafeSignature { signer: Some(*o), kind: "signature", owner: Some(true) }).collect();
             let mut details = view.rows(&chain.symbol);
@@ -334,7 +303,7 @@ impl Daemon {
             let status = match () {
                 _ if ready => "ready to execute".to_owned(),
                 _ if signed.len() >= threshold as usize => {
-                    let last = w.tx.nonce.saturating_sub(U256::ONE);
+                    let last = tx.nonce.saturating_sub(U256::ONE);
                     if last == nonce {
                         format!("waiting for nonce {nonce}")
                     } else {
@@ -345,9 +314,9 @@ impl Daemon {
             };
 
             txs.push(json!({
-                "nonce": w.tx.nonce.to_string(),
+                "nonce": tx.nonce.to_string(),
                 "safeTxHash": hash,
-                "tx": w.tx,
+                "tx": tx,
                 "signed": signed,
                 "missing": missing,
                 "canSign": local,
@@ -365,34 +334,31 @@ impl Daemon {
         let queue = json!({
             "chainId": chain_id,
             "chain": self.chain_label(chain_id),
-            "deployed": on_chain.is_some(),
+            "deployed": deployed,
             "nonce": nonce.to_string(),
             "threshold": threshold,
             "owners": owners.len(),
-            "queueUnavailable": error.is_some(),
+            "queueUnavailable": queue_unavailable,
             "txs": txs,
         });
-        Ok((queue, error))
+        Ok((queue, errors))
     }
 }
 
 /// Queues a Safe transaction, unless it's already queued with the same signatures. A dapp's
 /// request for the same transaction already stands for it.
 async fn offer(
-    d: &Arc<Daemon>,
-    safe: Address,
-    chain_id: u64,
-    candidate: &Candidate,
-    source: Source,
+    d: &Daemon,
+    hash: B256,
+    w: &Waiting,
     existing: Option<(u64, Box<PreparedSafeTx>)>,
 ) -> Result<(), RpcError> {
-    let hash = candidate.hash;
     if let Some((_, tx)) = &existing {
-        if tx.signatures.keys().eq(candidate.signed.iter()) && (tx.proposed || matches!(source, Source::Local(_))) {
+        if tx.signatures.keys().eq(w.pending.signatures.keys()) && (tx.proposed || !w.proposed) {
             return Ok(());
         }
         // A partial local snapshot mustn't replace confirmations during a service outage.
-        if tx.proposed && matches!(source, Source::Local(_)) {
+        if tx.proposed && !w.proposed {
             return Ok(());
         }
     } else if d.queue.list().iter().any(|i| {
@@ -400,19 +366,16 @@ async fn offer(
     }) {
         return Ok(());
     }
-    let prepared: PreparedSafeTx = match source {
-        Source::Service(t) => multisig::from_queued(d, safe, chain_id, &t).await?,
-        Source::Local(p) => multisig::from_pending(d, &p).await?,
-    };
+    let prepared = multisig::from_pending(d, &w.pending, w.proposed).await?;
     let mut details = prepared.details();
-    d.ens.annotate(d, chain_id, &mut details).await;
+    d.ens.annotate(d, prepared.chain_id, &mut details).await;
     let origin = if prepared.origin == "safe" { prepared.label.clone() } else { prepared.origin.clone() };
     let new = NewItem {
         kind: Kind::SafeQueued,
         origin,
         method: "safe queue".into(),
-        account: Some(safe),
-        chain_id,
+        account: Some(w.pending.safe),
+        chain_id: w.pending.chain_id,
         summary: prepared.summary(),
         details,
         data: prepared.data(),
@@ -432,7 +395,7 @@ async fn offer(
 mod tests {
     use super::*;
     use alloy::{primitives::Bytes, signers::{SignerSync, local::PrivateKeySigner}};
-    use crate::{ledger::LedgerAccount, queue::QueueEvent, safe::multisig::{PendingSafeTx, tests::test_daemon}};
+    use crate::{ledger::LedgerAccount, queue::QueueEvent, safe::{multisig::tests::test_daemon, tx::SafeTx}};
 
     #[tokio::test]
     async fn signed_proposals_show_all_blocking_nonces() {
@@ -454,6 +417,10 @@ mod tests {
         assert_eq!(txs[0]["status"], "ready to execute");
         assert_eq!(txs[1]["status"], "waiting for nonce 0");
         assert_eq!(txs[2]["status"], "waiting for nonces 0–3");
+        let id = txs[0]["queueId"].as_u64().unwrap();
+        assert_eq!(d.queue.ids(Default::default()), [id]);
+        assert_eq!(d.queue.get(id).unwrap().0.data["safeTxHash"], txs[0]["safeTxHash"]);
+        assert!(txs[1]["queueId"].is_null() && txs[2]["queueId"].is_null());
     }
 
     #[tokio::test]
@@ -476,8 +443,8 @@ mod tests {
         let hash = a.tx.hash(10, safe);
         let other = b.tx.hash(10, safe);
         d.state.lock().unwrap().safe_txs.extend([(hash, a), (other, b)]);
-        let mut missing = HashSet::new();
-        sync(&d, &mut missing).await;
+        let (first, second) = tokio::join!(d.safe_queue("test", vec![10]), d.safe_queue("test", vec![10]));
+        assert_eq!(first.unwrap(), second.unwrap());
         let ids = d.queue.ids(Default::default());
         assert_eq!(ids.len(), 2);
         let id = d.queue.safe_queued().into_iter().find(|(_, tx)| tx.hash == hash).unwrap().0;
@@ -485,13 +452,15 @@ mod tests {
         let mut events = d.queue.events.subscribe();
         let signature = signer.sign_hash_sync(&hash).unwrap();
         d.state.lock().unwrap().safe_txs.get_mut(&hash).unwrap().signatures.insert(owner, signature.as_bytes().to_vec().into());
-        sync(&d, &mut missing).await;
+        sync(&d).await;
         assert!(d.queue.get(id).unwrap().0.summary.contains("0/1 signed"));
         assert!(d.queue.claim(id).is_err());
         d.queue.note(id, "first attempt".into());
         d.queue.release(before.clone(), None, None);
 
-        sync(&d, &mut missing).await;
+        let refreshed = d.safe_queue("test", vec![10]).await.unwrap();
+        assert!(refreshed["chains"][0]["txs"].as_array().unwrap().iter()
+            .any(|t| t["queueId"] == id && t["signed"] == json!([owner])));
         assert_eq!(d.queue.ids(Default::default()), ids);
         let QueueEvent::Updated { item } = events.try_recv().unwrap() else { panic!("expected in-place refresh") };
         assert!(events.try_recv().is_err());
@@ -514,13 +483,15 @@ mod tests {
         let mut tx: super::super::api::MultisigTx = serde_json::from_str(include_str!("testdata/optimism-queued.json")).unwrap();
         tx.safe = safe;
         tx.safe_tx_hash = tx.safe_tx().hash(10, safe);
-        let candidate = Candidate { hash: tx.safe_tx_hash, nonce: tx.nonce, signed: BTreeSet::new() };
-        offer(&d, safe, 10, &candidate, Source::Service(tx), None).await.unwrap();
+        let waiting = Waiting {
+            pending: PendingSafeTx { safe, chain_id: 10, tx: tx.safe_tx(), signatures: BTreeMap::new(), origin: "safe".into() },
+            proposed: true, held: false, claimed: None,
+        };
+        offer(&d, tx.safe_tx_hash, &waiting, None).await.unwrap();
         let id = d.queue.ids(Default::default())[0];
-        let mut missing = HashSet::new();
-        sync(&d, &mut missing).await;
+        d.safe_queue("test", vec![10]).await.unwrap();
         assert_eq!(d.queue.ids(Default::default()), [id]);
-        sync(&d, &mut missing).await;
+        sync(&d).await;
         assert!(d.queue.ids(Default::default()).is_empty());
         assert_eq!(d.queue.claim(id).unwrap_err().code, ControlError::NOT_QUEUED);
     }
