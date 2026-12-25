@@ -183,7 +183,10 @@ pub async fn handle(d: &Arc<Daemon>, source: &Source, mut raw: Value) -> Option<
     }
     let origin = parse_origin(request_origin.as_deref());
 
-    let origin_chain = d.touch_origin(&origin, connecting);
+    let origin_chain = match d.touch_origin(&origin, connecting) {
+        Ok(chain) => chain,
+        Err(e) => return Some(error_response(id, RpcError::internal(e.message))),
+    };
     let chain_id = match obj.get("chainId") {
         None | Some(Value::Null) => origin_chain,
         Some(v) => match v.as_str().and_then(parse_hex_u64) {
@@ -313,7 +316,7 @@ async fn dispatch(d: &Arc<Daemon>, ctx: &Ctx, method: &str, params: Value) -> Re
             if d.chain(chain_id).is_none() {
                 return Err(RpcError::unknown_chain(chain_id));
             }
-            d.set_origin_chain(&ctx.origin, chain_id);
+            d.set_origin_chain(&ctx.origin, chain_id).map_err(|e| RpcError::internal(e.message))?;
             Ok(Value::Null)
         }
         "wallet_addEthereumChain" => add_chain(d, ctx, p.first()).await,
@@ -628,7 +631,7 @@ async fn safe_calls(d: &Arc<Daemon>, ctx: &Ctx, request: batch::Request) -> Resu
 async fn add_chain(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result<Value, RpcError> {
     let chain_id = param_chain_id(param)?;
     if d.chain(chain_id).is_some() {
-        d.set_origin_chain(&ctx.origin, chain_id);
+        d.set_origin_chain(&ctx.origin, chain_id).map_err(|e| RpcError::internal(e.message))?;
         return Ok(Value::Null);
     }
     let p = param.unwrap();
@@ -876,6 +879,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_save_does_not_publish_a_grant_or_chain_change() {
+        let (d, _) = Daemon::mock();
+        let account = Address::repeat_byte(1);
+        d.state.lock().unwrap().selected = Some(account);
+        // A directory at the destination makes rename fail even when tests run as root.
+        std::fs::create_dir_all(&d.paths.state).unwrap();
+        assert!(d.connect(LOCAL_ORIGIN).unwrap_err().message.contains("failed to save state"));
+        assert!(d.accounts_for(LOCAL_ORIGIN).is_empty());
+        assert!(d.switch_chain(LOCAL_ORIGIN, "10").is_err());
+        assert_eq!(d.origin_chain(LOCAL_ORIGIN), 1);
+        std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn connect_grants_without_a_request() {
         let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rpc-test-connect-home");
         let _ = std::fs::remove_dir_all(&home);
@@ -890,7 +907,7 @@ mod tests {
         assert_eq!(d.connect("Unknown").unwrap(), ("Unknown".to_owned(), account));
         assert_eq!(handle(&d, &source, payload.clone()).await.unwrap()["result"], json!([account]));
         assert_eq!(origin_label("Unknown"), "local");
-        d.set_origin_chain(LOCAL_ORIGIN, 8453);
+        d.set_origin_chain(LOCAL_ORIGIN, 8453).unwrap();
         assert_eq!(d.connections().unwrap(), vec![(LOCAL_ORIGIN.to_owned(), 8453)]);
         d.connect("http://local").unwrap();
         d.state.lock().unwrap().selected = Some(Address::repeat_byte(2));

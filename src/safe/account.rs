@@ -112,10 +112,10 @@ impl Daemon {
             .ok_or_else(|| ControlError::new(format!("no Safe matches `{target}`; add it with `rahakott safe add`")))
     }
 
-    fn store_safe(&self, address: Address, safe: SafeAccount) {
-        self.state.lock().unwrap().safes.insert(address, safe);
-        self.save_state();
+    fn store_safe(&self, address: Address, safe: SafeAccount) -> Result<(), ControlError> {
+        self.update_state(|state| Ok(state.safes.insert(address, safe)))?;
         self.emit(crate::daemon::WalletEvent::AccountsChanged);
+        Ok(())
     }
 
     /// Chains Safe runs a Transaction Service on, among the configured ones.
@@ -163,7 +163,7 @@ impl Daemon {
             .filter(|(_, c)| c.owners != first.owners || c.threshold != first.threshold)
             .map(|(id, _)| self.chain_label(*id))
             .collect();
-        self.store_safe(address, safe.clone());
+        self.store_safe(address, safe.clone())?;
         Ok(json!({
             "address": address,
             "label": safe.label(address),
@@ -290,19 +290,21 @@ impl Daemon {
             let state = if c["deployed"].as_bool().unwrap_or(false) { ChainState::Deployed } else { ChainState::Counterfactual };
             safe.chains.insert(chain_id, state);
         }
-        self.store_safe(address, safe.clone());
+        self.store_safe(address, safe.clone())?;
         tracing::info!(%address, label = safe.label(address), "safe created");
         Ok(json!({ "address": address, "label": safe.label(address), "plan": plan }))
     }
 
     pub fn safe_remove(&self, target: &str) -> Result<Value, ControlError> {
         let (address, safe) = self.resolve_safe(target)?;
-        self.state.lock().unwrap().safes.remove(&address);
-        let selected = self.selected() == Some(address);
-        if selected {
-            self.state.lock().unwrap().selected = None;
-        }
-        self.save_state();
+        let selected = self.update_state(|state| {
+            state.safes.remove(&address);
+            let selected = state.selected == Some(address);
+            if selected {
+                state.selected = None;
+            }
+            Ok(selected)
+        })?;
         self.emit(crate::daemon::WalletEvent::AccountsChanged);
         Ok(json!({ "address": address, "label": safe.label(address), "deselected": selected }))
     }
@@ -340,7 +342,7 @@ impl Daemon {
             chains.push(entry);
         }
         if changed {
-            self.store_safe(address, safe.clone());
+            self.store_safe(address, safe.clone())?;
         }
         let keyring = self.keyring.lock().unwrap();
         let owners: Vec<Value> =
@@ -371,7 +373,7 @@ impl Daemon {
     ) -> Result<Value, ControlError> {
         let (address, safe) = self.resolve_safe(target)?;
         if self.has_safe_code(address, chain_id).await? {
-            self.mark_deployed(address, chain_id);
+            self.mark_deployed(address, chain_id)?;
             return Ok(json!({ "address": address, "chainId": chain_id, "alreadyDeployed": true }));
         }
         let config = safe.config.clone().ok_or_else(|| {
@@ -414,7 +416,7 @@ impl Daemon {
                 }
                 match self.has_safe_code(address, chain_id).await {
                     Ok(true) => {
-                        self.mark_deployed(address, chain_id);
+                        self.mark_deployed(address, chain_id)?;
                         return Ok(json!({ "address": address, "chainId": chain_id, "hash": hash, "relayed": true, "task": task }));
                     }
                     Ok(_) => progress(format!("{}s · no contract code at {address} yet", start.elapsed().as_secs())),
@@ -492,22 +494,20 @@ impl Daemon {
         }
         if provider.get_code_at(address).await.is_ok_and(|code| !code.is_empty()) {
             tracing::info!(%address, chain_id, %hash, "safe deployed");
-            self.mark_deployed(address, chain_id);
+            if let Err(e) = self.mark_deployed(address, chain_id) {
+                tracing::error!(%address, chain_id, %e, "could not record Safe deployment");
+            }
         } else {
             tracing::warn!(%address, chain_id, %hash, "safe deployment didn't leave code at the address");
         }
     }
 
-    pub(crate) fn mark_deployed(&self, address: Address, chain_id: u64) {
-        let changed = {
-            let mut state = self.state.lock().unwrap();
-            match state.safes.get_mut(&address) {
-                Some(safe) => safe.chains.insert(chain_id, ChainState::Deployed) != Some(ChainState::Deployed),
-                None => false,
+    pub(crate) fn mark_deployed(&self, address: Address, chain_id: u64) -> Result<(), ControlError> {
+        self.update_state(|state| {
+            if let Some(safe) = state.safes.get_mut(&address) {
+                safe.chains.insert(chain_id, ChainState::Deployed);
             }
-        };
-        if changed {
-            self.save_state();
-        }
+            Ok(())
+        })
     }
 }

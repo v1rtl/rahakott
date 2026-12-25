@@ -335,7 +335,7 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
         }
         "tokens_remove" => {
             let TokenRef { chain_id, address } = param(p)?;
-            if !d.remove_token(chain_id, address) {
+            if !d.remove_token(chain_id, address)? {
                 return Err(ControlError::new(format!("{address} isn't tracked on chain {chain_id}")));
             }
             Ok(json!(true))
