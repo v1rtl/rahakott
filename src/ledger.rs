@@ -4,7 +4,11 @@
 //! when HID is unavailable. The helper also releases the device when it exits, so Ledger Live
 //! can use it in between.
 
-use std::process::Stdio;
+mod cal;
+mod clear;
+mod eip712;
+
+use std::{path::PathBuf, process::Stdio, sync::Arc};
 
 use alloy::{
     consensus::SignableTransaction,
@@ -16,6 +20,8 @@ use alloy::{
 };
 use alloy_signer_ledger::{HDPath, LedgerError, LedgerSigner, coins_ledger};
 use anyhow::{Result, bail};
+use coins_ledger::transports::{Ledger, LedgerAsync};
+use futures::lock::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -83,9 +89,9 @@ pub fn validate_path(path: &str) -> Result<()> {
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
     Addresses { paths: Vec<String> },
-    SignTransaction { path: String, address: Address, payload: Bytes },
+    SignTransaction { path: String, address: Address, payload: Bytes, #[serde(default)] descriptors: Option<PathBuf> },
     SignMessage { path: String, address: Address, message: Bytes },
-    SignTypedData { path: String, address: Address, data: Box<TypedData> },
+    SignTypedData { path: String, address: Address, data: Box<TypedData>, #[serde(default)] descriptors: Option<PathBuf> },
     SignAuthorization { path: String, address: Address, auth: Authorization },
 }
 
@@ -138,6 +144,7 @@ pub async fn addresses(paths: Vec<String>) -> Result<Vec<Address>, String> {
 #[derive(Debug, Clone)]
 pub struct LedgerProxy {
     pub account: LedgerAccount,
+    pub descriptors: PathBuf,
 }
 
 impl LedgerProxy {
@@ -156,7 +163,8 @@ impl LedgerProxy {
 
     pub async fn sign_typed_data(&self, data: &TypedData) -> alloy::signers::Result<Signature> {
         let LedgerAccount { address, path } = self.account.clone();
-        self.sign(Request::SignTypedData { path, address, data: Box::new(data.clone()) }).await
+        let descriptors = Some(self.descriptors.clone());
+        self.sign(Request::SignTypedData { path, address, data: Box::new(data.clone()), descriptors }).await
     }
 
     pub async fn sign_authorization(&self, auth: &Authorization) -> alloy::signers::Result<Signature> {
@@ -173,7 +181,8 @@ impl TxSigner<Signature> for LedgerProxy {
 
     async fn sign_transaction(&self, tx: &mut dyn SignableTransaction<Signature>) -> alloy::signers::Result<Signature> {
         let LedgerAccount { address, path } = self.account.clone();
-        self.sign(Request::SignTransaction { path, address, payload: tx.encoded_for_signing().into() }).await
+        let descriptors = Some(self.descriptors.clone());
+        self.sign(Request::SignTransaction { path, address, payload: tx.encoded_for_signing().into(), descriptors }).await
     }
 }
 
@@ -201,20 +210,20 @@ async fn run(req: Request) -> Result<Response, String> {
             }
             Ok(Response::Addresses(addresses))
         }
-        Request::SignTransaction { path, address, payload } => {
-            let signer = open(&path, address).await?;
-            signer.sign_tx_rlp(&payload).await.map(signature).map_err(describe)
+        Request::SignTransaction { path, address, payload, descriptors } => {
+            let (signer, transport) = open(&path, address).await?;
+            clear::sign_transaction(&signer, &transport, &path, &payload, descriptors.as_deref()).await.map(signature)
         }
         Request::SignMessage { path, address, message } => {
-            let signer = open(&path, address).await?;
+            let (signer, _) = open(&path, address).await?;
             signer.sign_message(&message).await.map(signature).map_err(describe_signer)
         }
-        Request::SignTypedData { path, address, data } => {
-            let signer = open(&path, address).await?;
-            signer.sign_dynamic_typed_data(&data).await.map(signature).map_err(describe_signer)
+        Request::SignTypedData { path, address, data, descriptors } => {
+            let (signer, transport) = open(&path, address).await?;
+            clear::sign_typed_data(&signer, &transport, &path, &data, descriptors.as_deref()).await.map(signature)
         }
         Request::SignAuthorization { path, address, auth } => {
-            let signer = open(&path, address).await?;
+            let (signer, _) = open(&path, address).await?;
             signer.sign_auth(&auth).await.map(signature).map_err(describe)
         }
     }
@@ -222,13 +231,17 @@ async fn run(req: Request) -> Result<Response, String> {
 
 /// Connects and checks that the device holds `address`, so a different Ledger (or seed) fails
 /// before asking for a confirmation.
-async fn open(path: &str, address: Address) -> Result<LedgerSigner, String> {
-    let signer = LedgerSigner::new(HDPath::Other(path.to_owned()), None).await.map_err(describe)?;
+async fn open(path: &str, address: Address) -> Result<(LedgerSigner, Arc<Mutex<Ledger>>), String> {
+    // The address check, app version and clear-signing APDUs must use the same HID connection.
+    let device = Ledger::init().await.map_err(|e| describe(e.into()))?;
+    let transport = Arc::new(Mutex::new(device));
+    let signer = LedgerSigner::new_with_transport(HDPath::Other(path.to_owned()), None, transport.clone())
+        .await.map_err(describe)?;
     let derived = Signer::address(&signer);
     if derived != address {
         return Err(format!("the connected Ledger derives {derived} at {path}, not {address}"));
     }
-    Ok(signer)
+    Ok((signer, transport))
 }
 
 fn describe_signer(err: alloy::signers::Error) -> String {

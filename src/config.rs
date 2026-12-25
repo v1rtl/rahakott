@@ -15,6 +15,8 @@ pub struct Paths {
     pub socket: PathBuf,
     /// The last token list fetched from `token_list_url`.
     pub token_list: PathBuf,
+    /// Optional local exports of Ledger's signed clear-signing metadata.
+    pub ledger: PathBuf,
 }
 
 impl Paths {
@@ -29,6 +31,7 @@ impl Paths {
             state: home.join("state.json"),
             socket: home.join("rahakott.sock"),
             token_list: home.join("tokenlist.json"),
+            ledger: home.join("ledger"),
         })
     }
 }
