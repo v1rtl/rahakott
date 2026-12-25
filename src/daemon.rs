@@ -499,7 +499,7 @@ impl Daemon {
         {
             let keyring = self.keyring.lock().unwrap();
             if let Some(account) = keyring.ledger(address) {
-                return Ok(WalletSigner::Ledger(LedgerProxy { account }));
+                return Ok(WalletSigner::Ledger(LedgerProxy { account, descriptors: self.paths.ledger.clone() }));
             }
             if let Some(signer) = keyring.signer(address) {
                 return Ok(WalletSigner::Local(signer));

@@ -484,7 +484,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         Some(order) => details.extend(order.rows()),
         None => details.push(("message".into(), serde_json::to_string_pretty(&typed.message).unwrap_or_default())),
     }
-    // A Ledger shows these two hashes instead of the fields.
+    // Older Ledger apps show just these hashes; newer ones can show them alongside the fields.
     if d.keyring.lock().unwrap().ledger(address).is_some()
         && let Ok(message_hash) = typed.hash_struct()
     {

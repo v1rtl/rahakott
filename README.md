@@ -7,7 +7,7 @@ An Ethereum CLI wallet with local key storage and human-readable transaction pre
 - A system-wide wallet daemon for dapps, the Frame Companion browser extension, `cast` and other JSON-RPC clients (`rahakott daemon`).
 - Interactively approve or reject connections, transactions and message signing requests with `rahakott queue`.
 - Use existing Foundry and Frame keystores (`rahakott accounts`, `rahakott unlock`).
-- Ledger hardware wallet support (`rahakott ledger`).
+- Ledger hardware wallet support (`rahakott ledger`), with [offline clear signing](#ledger-clear-signing) on **Ledger Ethereum app 1.24.0+**.
 - Safe multisig integration via `rahakott safe`, including proposer management through the Safe Transaction Service API (`rahakott safe proposer`).
 - Inspect decoded calls, simulation results and detailed CoW Protocol and Privacy Pools previews (`rahakott queue show`).
 - Decode calldata locally using Foundry's signature cache (`offline = true` in `config.toml`).
@@ -81,6 +81,35 @@ For Safe transactions, the account named by `--execute` pays gas on the
 request's chain. Use `--no-execute` to collect signatures without sending.
 If a signer or the gas payer is locked, `queue approve` asks for its keystore
 password and unlocks it for that approval only.
+
+### Ledger clear signing
+
+Rahakott supports offline clear signing starting with **Ledger Ethereum app
+[1.24.0](https://github.com/LedgerHQ/app-ethereum/releases/tag/1.24.0)**.
+
+For EIP-712 messages, including Safe owner signatures, Rahakott sends the
+schema and values to the device. The device computes the signing hash.
+Signing and descriptor lookup work offline.
+
+Ledger's [Generic Clear Signing](https://github.com/LedgerHQ/app-ethereum/blob/1.24.0/doc/gcs.md)
+requires a Ledger-signed description of the operation and each nested contract
+call. The bundled snapshot covers ERC-20 transfers and approvals for USDC,
+USDT, DAI and WETH on Ethereum, and USDC on Optimism, Base and Arbitrum.
+It also covers on-chain `permit` calls for those USDC contracts.
+
+For additional coverage, place Ledger Crypto Asset List JSON exports in
+`~/.config/rahakott/ledger/*.json` (or `$RAHAKOTT_HOME/ledger/`). Each file
+is a JSON array with production signatures. Use `descriptors_calldata_eip712`
+for typed messages, `descriptors_calldata` for contract calls, and `descriptor`
+for tokens. Files are read in filename order at signing time. An unsigned ABI
+or ERC-7730 file alone cannot authorize a formatted review.
+
+Without a matching signed message description, the device shows raw EIP-712
+fields and a warning. Ledger requires **Raw messages** or **Blind signing**
+for that review. Older apps show the domain and message hashes. Rejection
+on the device ends the request.
+
+### Configuration
 
 Configuration: `~/.config/rahakott/config.toml`. See `rahakott --help` for all commands.
 
