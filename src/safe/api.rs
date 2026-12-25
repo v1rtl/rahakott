@@ -20,7 +20,11 @@ pub const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 // About two a second get through; at exactly that, some still come back 429.
-pub static SAFE_GATE: Gate = Gate::new(Duration::from_millis(600));
+pub static SAFE_GATE: Gate = Gate::with_monthly_quota(
+    Duration::from_millis(600),
+    "; set SAFE_API_KEY or safe_api_key and restart the daemon",
+);
+static KEYED_GATE: Gate = Gate::with_monthly_quota(Duration::from_millis(600), "");
 pub static SAFE_GATEWAY_GATE: Gate = Gate::new(Duration::from_millis(200));
 
 /// Safe Transaction Service slugs (`{SAFE_API}/<slug>`), from Safe's config service.
@@ -116,6 +120,15 @@ impl Services {
 
     pub fn relay(&self, chain_id: u64) -> Option<Relay<'_>> {
         self.enabled.then_some(Relay { services: self, chain_id })
+    }
+
+    pub fn background_tx_service(&self, chain_id: u64) -> Option<TxService<'_>> {
+        self.api_key.as_ref()?;
+        self.tx_service(chain_id)
+    }
+
+    fn gate(&self) -> &'static Gate {
+        if self.api_key.is_some() { &KEYED_GATE } else { &SAFE_GATE }
     }
 
     fn with_key(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -218,7 +231,7 @@ const QUEUE_PAGES: usize = 5;
 impl TxService<'_> {
     async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T, String> {
         let s = self.services;
-        http::request(&SAFE_GATE, "Safe Transaction Service", || s.with_key(s.http.get(url))).await
+        http::request(s.gate(), "Safe Transaction Service", || s.with_key(s.http.get(url))).await
     }
 
     async fn post(&self, url: &str, body: Value) -> Result<(), String> {
@@ -228,7 +241,7 @@ impl TxService<'_> {
     async fn send(&self, method: reqwest::Method, url: &str, body: Value) -> Result<(), String> {
         let s = self.services;
         let request = || s.with_key(s.http.request(method.clone(), url).json(&body));
-        http::send(&SAFE_GATE, "Safe Transaction Service", request, true).await?;
+        http::send(s.gate(), "Safe Transaction Service", request, true).await?;
         Ok(())
     }
 
@@ -514,6 +527,14 @@ fn null_as_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(de:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyless_queue_reads_are_on_demand_only() {
+        let anonymous = Services::new(None, true);
+        assert!(anonymous.tx_service(42161).is_some());
+        assert!(anonymous.background_tx_service(42161).is_none());
+        assert!(Services::new(Some("key".into()), true).background_tx_service(42161).is_some());
+    }
 
     #[test]
     fn reads_a_queued_transaction() {
