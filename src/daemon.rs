@@ -119,7 +119,7 @@ pub struct ApproveParams {
     pub propose_as: Option<Address>,
 }
 
-type SafeNonceLocks = HashMap<(Address, u64), Arc<tokio::sync::Mutex<()>>>;
+type NonceLocks = HashMap<(Address, u64), Arc<tokio::sync::Mutex<()>>>;
 type SafeSyncLocks = HashMap<(Address, u64), Arc<tokio::sync::Mutex<std::collections::HashSet<u64>>>>;
 
 pub struct Daemon {
@@ -133,13 +133,15 @@ pub struct Daemon {
     pub ens: Ens,
     /// Submitted `wallet_sendCalls` batches by id.
     pub bundles: Mutex<HashMap<String, Bundle>>,
+    pub pending_bundles: Mutex<std::collections::HashSet<String>>,
     pub events: broadcast::Sender<WalletEvent>,
     /// Wakes the balance tracker early (token added, account switched).
     pub assets_refresh: tokio::sync::Notify,
     pub token_list: Mutex<Arc<tokenlist::Tokens>>,
     pub safe_services: safe::api::Services,
     /// Serialize nonce selection through queue insertion for each Safe on each chain.
-    pub safe_nonce_locks: Mutex<SafeNonceLocks>,
+    pub safe_nonce_locks: Mutex<NonceLocks>,
+    send_locks: Mutex<NonceLocks>,
     /// Serialize polling and manual refreshes per Safe/chain; remember proposals missing for one poll.
     pub safe_sync_locks: Mutex<SafeSyncLocks>,
     /// Wakes the Safe queue sync early (a Safe transaction was signed or executed).
@@ -157,6 +159,23 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    #[cfg(test)]
+    pub fn mock() -> (Arc<Self>, alloy::transports::mock::Asserter) {
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/mock-{}", uuid::Uuid::new_v4()));
+        let config = Config {
+            offline: true,
+            foundry_keystores: vec![],
+            frame_signers: Some(home.join("frame")),
+            poll_interval_ms: 5,
+            ..Default::default()
+        };
+        let d = Self::new(config, Paths::new(Some(home)).unwrap()).unwrap();
+        let rpc = alloy::transports::mock::Asserter::new();
+        let provider = ProviderBuilder::new().disable_recommended_fillers().connect_mocked_client(rpc.clone());
+        d.providers.lock().unwrap().insert(1, provider.erased());
+        (d, rpc)
+    }
+
     pub fn new(config: Config, paths: Paths) -> anyhow::Result<Arc<Self>> {
         let state = State::load(&paths.state)?;
         let daemon = Self {
@@ -164,6 +183,8 @@ impl Daemon {
             sigs: SignatureDb::new(config.signature_cache(), config.offline),
             ens: Ens::default(),
             bundles: Mutex::default(),
+            pending_bundles: Mutex::default(),
+            send_locks: Mutex::default(),
             verified: Verified::new(
                 (config.sourcify && !config.offline).then(|| Sourcify::new(&config.sourcify_url)),
                 config
@@ -205,10 +226,20 @@ impl Daemon {
         );
     }
 
-    pub fn save_state(&self) {
-        if let Err(err) = self.state.lock().unwrap().save(&self.paths.state) {
-            tracing::error!(%err, "failed to save state");
-        }
+    /// Keep nonce selection and broadcast together for all local senders on this chain.
+    pub async fn lock_sender(&self, from: Address, chain: u64) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.send_locks.lock().unwrap().entry((from, chain)).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Publish changes to readers only once the replacement file is in place.
+    pub fn update_state<T>(&self, edit: impl FnOnce(&mut State) -> Result<T, ControlError>) -> Result<T, ControlError> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.clone();
+        let result = edit(&mut next)?;
+        next.save(&self.paths.state).map_err(|e| ControlError::new(format!("failed to save state: {e}")))?;
+        *state = next;
+        Ok(result)
     }
 
     pub fn emit(&self, event: WalletEvent) {
@@ -305,32 +336,28 @@ impl Daemon {
     // ---- origins ----
 
     /// Records the origin (unless this is the extension's connection probe) and returns its chain.
-    pub fn touch_origin(&self, origin: &str, connecting: bool) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        if let Some(existing) = state.origins.get(origin) {
-            return existing.chain_id;
+    pub fn touch_origin(&self, origin: &str, connecting: bool) -> Result<u64, ControlError> {
+        if let Some(existing) = self.state.lock().unwrap().origins.get(origin) {
+            return Ok(existing.chain_id);
         }
         let chain_id = self.config.default_chain;
-        if !connecting {
-            state.origins.insert(origin.to_owned(), OriginState { chain_id });
-            drop(state);
-            self.save_state();
+        if connecting {
+            return Ok(chain_id);
         }
-        chain_id
+        self.update_state(|state| Ok(state.origins.entry(origin.to_owned()).or_insert(OriginState { chain_id }).chain_id))
     }
 
-    pub fn set_origin_chain(&self, origin: &str, chain_id: u64) {
-        let changed = {
-            let mut state = self.state.lock().unwrap();
+    pub fn set_origin_chain(&self, origin: &str, chain_id: u64) -> Result<(), ControlError> {
+        let changed = self.update_state(|state| {
             let entry = state.origins.entry(origin.to_owned()).or_insert(OriginState { chain_id });
             let changed = entry.chain_id != chain_id;
             entry.chain_id = chain_id;
-            changed
-        };
-        self.save_state();
+            Ok(changed)
+        })?;
         if changed {
             self.emit(WalletEvent::ChainChanged { origin: origin.to_owned() });
         }
+        Ok(())
     }
 
     pub fn origin_chain(&self, origin: &str) -> u64 {
@@ -377,10 +404,7 @@ impl Daemon {
         let signers = decrypt(unit.clone(), password).await?;
         let addresses: Vec<Address> = signers.iter().map(|s| s.address()).collect();
         if let Unit::Foundry(k) = &unit {
-            let mut state = self.state.lock().unwrap();
-            state.foundry_addresses.insert(k.path.clone(), addresses[0]);
-            drop(state);
-            self.save_state();
+            self.update_state(|state| Ok(state.foundry_addresses.insert(k.path.clone(), addresses[0])))?;
             self.rescan();
         }
         self.keyring.lock().unwrap().insert(signers);
@@ -418,8 +442,10 @@ impl Daemon {
                 }
             }
         };
-        self.state.lock().unwrap().selected = Some(address);
-        self.save_state();
+        self.update_state(|state| {
+            state.selected = Some(address);
+            Ok(())
+        })?;
         self.emit(WalletEvent::AccountsChanged);
         self.assets_refresh.notify_one();
         Ok(address)
@@ -433,7 +459,7 @@ impl Daemon {
             return Err(ControlError::new(format!("{origin} isn't a valid origin")));
         }
         let account = self.selected().ok_or_else(|| ControlError::new("no account selected"))?;
-        self.grant(account, &origin);
+        self.grant(account, &origin)?;
         Ok((origin, account))
     }
 
@@ -450,14 +476,13 @@ impl Daemon {
 
     pub fn disconnect(&self, origin: &str) -> Result<String, ControlError> {
         let origin = rpc::parse_origin(Some(origin));
-        {
-            let mut state = self.state.lock().unwrap();
+        self.update_state(|state| {
             let account = state.selected.ok_or_else(|| ControlError::new("no account selected"))?;
             if state.permissions.get_mut(&account).and_then(|p| p.remove(&origin)).is_none() {
                 return Err(ControlError::new(format!("{} is not connected", rpc::origin_label(&origin))));
             }
-        }
-        self.save_state();
+            Ok(())
+        })?;
         self.emit(WalletEvent::AccountsChanged);
         Ok(origin)
     }
@@ -469,7 +494,7 @@ impl Daemon {
             return Err(ControlError::new(format!("{origin} isn't a valid origin")));
         }
         let chain_id = self.resolve_chain(chain)?;
-        self.set_origin_chain(&origin, chain_id);
+        self.set_origin_chain(&origin, chain_id)?;
         Ok((origin, chain_id))
     }
 
@@ -487,14 +512,14 @@ impl Daemon {
         }
     }
 
-    fn grant(&self, account: Address, origin: &str) {
+    fn grant(&self, account: Address, origin: &str) -> Result<(), ControlError> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        self.state.lock().unwrap().permissions.entry(account).or_default().insert(origin.to_owned(), now);
-        self.save_state();
+        self.update_state(|state| Ok(state.permissions.entry(account).or_default().insert(origin.to_owned(), now)))?;
         self.emit(WalletEvent::AccountsChanged);
+        Ok(())
     }
 
     /// The signer for an account: its Ledger, the unlocked key, or a one-off decrypt with
@@ -604,7 +629,9 @@ impl Daemon {
             self.state.lock().unwrap().selected = None;
             self.emit(WalletEvent::AccountsChanged);
         }
-        self.save_state();
+        // The keystore is already gone, so keep the in-memory cleanup even on error.
+        self.state.lock().unwrap().save(&self.paths.state)
+            .map_err(|e| ControlError::new(format!("keystore removed, but failed to save state: {e}")))?;
         tracing::info!(unit = unit.label(), path = %path.display(), "removed");
         Ok(summary)
     }
@@ -631,15 +658,14 @@ impl Daemon {
     /// Reads the addresses at `paths` from the connected Ledger and remembers them.
     pub async fn ledger_add(&self, paths: Vec<String>) -> Result<Vec<LedgerAccount>, ControlError> {
         let accounts: Vec<LedgerAccount> = self.ledger_addresses(paths).await?.into_iter().map(|(a, _)| a).collect();
-        {
-            let mut state = self.state.lock().unwrap();
+        self.update_state(|state| {
             for account in &accounts {
                 if !state.ledger_accounts.iter().any(|a| a.path == account.path) {
                     state.ledger_accounts.push(account.clone());
                 }
             }
-        }
-        self.save_state();
+            Ok(())
+        })?;
         self.rescan();
         Ok(accounts)
     }
@@ -650,32 +676,32 @@ impl Daemon {
         let Unit::Ledger(account) = self.keyring.lock().unwrap().resolve(target)? else {
             return Err(ControlError::new(format!("{target} isn't a Ledger account")));
         };
-        self.state.lock().unwrap().ledger_accounts.retain(|a| a.path != account.path);
-        self.save_state();
+        self.update_state(|state| {
+            state.ledger_accounts.retain(|a| a.path != account.path);
+            Ok(())
+        })?;
         self.rescan();
         Ok(account)
     }
 
     // ---- tokens ----
 
-    pub fn add_token(&self, chain_id: u64, address: Address, token: Token) {
-        self.state.lock().unwrap().tokens.entry(chain_id).or_default().insert(address, token);
-        self.save_state();
+    pub fn add_token(&self, chain_id: u64, address: Address, token: Token) -> Result<(), ControlError> {
+        self.update_state(|state| Ok(state.tokens.entry(chain_id).or_default().insert(address, token)))?;
         self.assets_refresh.notify_one();
+        Ok(())
     }
 
-    pub fn remove_token(&self, chain_id: u64, address: Address) -> bool {
-        let removed = {
-            let mut state = self.state.lock().unwrap();
+    pub fn remove_token(&self, chain_id: u64, address: Address) -> Result<bool, ControlError> {
+        let removed = self.update_state(|state| {
             let removed = state.tokens.get_mut(&chain_id).is_some_and(|t| t.remove(&address).is_some());
             state.tokens.retain(|_, tokens| !tokens.is_empty());
-            removed
-        };
+            Ok(removed)
+        })?;
         if removed {
-            self.save_state();
             self.assets_refresh.notify_one();
         }
-        removed
+        Ok(removed)
     }
 
     /// Reads the token's metadata on-chain and starts tracking it.
@@ -684,7 +710,7 @@ impl Daemon {
         let token = assets::metadata(&provider, address)
             .await
             .ok_or_else(|| ControlError::new(format!("{address} on chain {chain_id} doesn't look like an ERC-20")))?;
-        self.add_token(chain_id, address, token.clone());
+        self.add_token(chain_id, address, token.clone())?;
         Ok(token)
     }
 
@@ -794,32 +820,35 @@ impl Daemon {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));
                 }
-                self.grant(address, &origin);
+                self.grant(address, &origin).map_err(err)?;
                 Ok((json!(true), json!({ "granted": origin, "account": address })))
             }
             Payload::AddChain { origin, chain_id, chain } => {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));
                 }
-                self.state.lock().unwrap().custom_chains.insert(chain_id, chain);
-                self.save_state();
+                let changed = self.update_state(|state| {
+                    state.custom_chains.insert(chain_id, chain);
+                    Ok(state.origins.insert(origin.clone(), OriginState { chain_id }).is_some_and(|o| o.chain_id != chain_id))
+                }).map_err(err)?;
                 self.emit(WalletEvent::ChainsChanged);
-                self.set_origin_chain(&origin, chain_id);
+                if changed {
+                    self.emit(WalletEvent::ChainChanged { origin });
+                }
                 Ok((Value::Null, json!({ "added": chain_id })))
             }
             Payload::AddToken { chain_id, address, token } => {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));
                 }
-                self.add_token(chain_id, address, token);
+                self.add_token(chain_id, address, token).map_err(err)?;
                 Ok((json!(true), json!({ "token": address, "chainId": chain_id })))
             }
             Payload::Extension { id } => {
                 if params.dry_run {
                     return Ok((Value::Null, json!({ "needsPassword": false })));
                 }
-                self.state.lock().unwrap().known_extensions.insert(id.clone(), true);
-                self.save_state();
+                self.update_state(|state| Ok(state.known_extensions.insert(id.clone(), true))).map_err(err)?;
                 Ok((json!(true), json!({ "extension": id })))
             }
         }
@@ -886,12 +915,13 @@ impl Daemon {
         let from = tx.from();
 
         let mut notes = vec![];
-        if !params.dry_run
-            && !tx.caller_set.contains(&"nonce")
-            && let Ok(pending) = provider.get_transaction_count(from).pending().await
-            && tx.request.nonce.is_some_and(|n| pending > n)
-        {
-            notes.push(format!("nonce bumped {} → {pending}", tx.request.nonce.unwrap()));
+        let _sender = if params.dry_run { None } else { Some(self.lock_sender(from, tx.chain_id).await) };
+        if !params.dry_run && !tx.caller_set.contains(&"nonce") {
+            let pending = provider.get_transaction_count(from).pending().await
+                .map_err(|e| (ControlError::from(RpcError::from_transport(e)), None))?;
+            if let Some(old) = tx.request.nonce && pending != old {
+                notes.push(format!("nonce updated {old} → {pending}"));
+            }
             tx.request.nonce = Some(pending);
         }
         if let Ok(balance) = provider.get_balance(from).await {

@@ -71,6 +71,7 @@ pub enum Mode {
 #[derive(Debug, Clone)]
 pub struct PreparedBatch {
     pub id: String,
+    _reservation: Arc<Reservation>,
     pub origin: String,
     pub from: Address,
     pub chain_id: u64,
@@ -135,9 +136,33 @@ fn check_capabilities(caps: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct Reservation {
+    daemon: std::sync::Weak<Daemon>,
+    id: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(d) = self.daemon.upgrade() {
+            d.pending_bundles.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+/// Retain the reservation across queue claims and retries, even if the caller disconnects.
+fn reserve(d: &Arc<Daemon>, id: &str) -> Result<Arc<Reservation>, RpcError> {
+    let mut pending = d.pending_bundles.lock().unwrap();
+    if d.bundles.lock().unwrap().contains_key(id) || !pending.insert(id.to_owned()) {
+        return Err(err(5720, format!("bundle id {id} already exists")));
+    }
+    Ok(Arc::new(Reservation { daemon: Arc::downgrade(d), id: id.to_owned() }))
+}
+
 /// A validated `wallet_sendCalls` request.
 pub struct Request {
     pub id: String,
+    reservation: Arc<Reservation>,
     pub chain_id: u64,
     pub from: Address,
     pub calls: Vec<BatchCall>,
@@ -164,7 +189,6 @@ pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Resu
         return Err(err(5740, format!("at most {MAX_CALLS} calls per batch")));
     }
     let id = match p["id"].as_str() {
-        Some(id) if d.bundles.lock().unwrap().contains_key(id) => return Err(err(5720, format!("bundle id {id} already exists"))),
         Some(id) => id.to_owned(),
         None => format!("0x{}", const_hex::encode(B256::random())),
     };
@@ -193,12 +217,13 @@ pub async fn parse(d: &Arc<Daemon>, account: Option<Address>, p: &Value) -> Resu
         };
         calls.push(BatchCall { to, value, data, view: CallView::default() });
     }
-    Ok(Request { id, chain_id, from, calls, atomic_required: p["atomicRequired"].as_bool().unwrap_or(false) })
+    let reservation = reserve(d, &id)?;
+    Ok(Request { id, reservation, chain_id, from, calls, atomic_required: p["atomicRequired"].as_bool().unwrap_or(false) })
 }
 
 /// Prepares a request from an account (not a Safe) for the queue.
 pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<PreparedBatch, RpcError> {
-    let Request { id, chain_id, from, mut calls, atomic_required } = request;
+    let Request { id, reservation, chain_id, from, mut calls, atomic_required } = request;
     let provider = d.provider(chain_id)?;
     let executors = &d.config.batch_executors;
     let mode = match (delegation(&provider, from).await?, atomic_required) {
@@ -245,7 +270,7 @@ pub async fn prepare(d: &Arc<Daemon>, origin: &str, request: Request) -> Result<
         }
     };
     let tx = tx::prepare(d, req, chain_id, true, sim).await?;
-    Ok(PreparedBatch { id, origin: origin.to_owned(), from, chain_id, calls, mode, tx })
+    Ok(PreparedBatch { id, _reservation: reservation, origin: origin.to_owned(), from, chain_id, calls, mode, tx })
 }
 
 impl PreparedBatch {
@@ -328,9 +353,12 @@ pub async fn submit(
     let provider = d.provider(batch.chain_id).map_err(|e| e.message)?;
     match batch.mode {
         Mode::Atomic { executor, upgrade } => {
+            let _sender = d.lock_sender(batch.from, batch.chain_id).await;
+            let pending = provider.get_transaction_count(batch.from).pending().await.map_err(|e| e.to_string())?;
+            tx.request.nonce = Some(pending);
             if upgrade {
                 // The sender's own nonce is bumped before authorizations are processed.
-                let nonce = tx.request.nonce.ok_or("missing nonce")? + 1;
+                let nonce = pending.checked_add(1).ok_or("authorization nonce overflow")?;
                 let auth = Authorization { chain_id: U256::from(batch.chain_id), address: executor, nonce };
                 let sig = signer.sign_authorization(&auth).await.map_err(|e| e.to_string())?;
                 tx.request.authorization_list = Some(vec![auth.into_signed(sig)]);
@@ -357,72 +385,41 @@ pub async fn submit(
                 },
             );
             let id = batch.id.clone();
-            tokio::spawn(run_sequential(d.clone(), batch, tx.request, signer, provider));
+            tokio::spawn(run_sequential(d.clone(), batch.id, batch.calls, tx.request, signer, provider));
             Ok(json!({ "bundle": id }))
         }
     }
 }
 
-/// Sends the calls one by one. When a call can't be estimated, it waits for the previous one to
-/// land first, since later calls often depend on earlier ones (approve, then swap).
+/// Only send a dependent call once the previous call has succeeded (approve, then swap).
 async fn run_sequential(
     d: Arc<Daemon>,
-    batch: PreparedBatch,
+    id: String,
+    calls: Vec<BatchCall>,
     template: TransactionRequest,
     signer: WalletSigner,
     provider: DynProvider,
 ) {
     let wallet = EthereumWallet::from(signer);
-    let mut nonce = template.nonce.unwrap_or_default();
     let mut previous: Option<B256> = None;
-    for (i, call) in batch.calls.iter().enumerate() {
-        let mut req = TransactionRequest {
-            from: Some(batch.from),
-            to: Some(TxKind::Call(call.to)),
-            value: Some(call.value),
-            input: call.data.clone().into(),
-            chain_id: Some(batch.chain_id),
-            nonce: Some(nonce),
-            gas_price: template.gas_price,
-            max_fee_per_gas: template.max_fee_per_gas,
-            max_priority_fee_per_gas: template.max_priority_fee_per_gas,
-            ..Default::default()
-        };
-        let mut gas = provider.estimate_gas(req.clone()).await;
-        if gas.is_err()
-            && let Some(prev) = previous
-        {
-            wait_for_receipt(&provider, prev).await;
-            gas = provider.estimate_gas(req.clone()).await;
-        }
-        let result = match gas {
-            Ok(gas) => {
-                req.gas = Some(if i == 0 { template.gas.unwrap_or(gas) } else { gas });
-                match req.build(&wallet).await {
-                    Ok(envelope) => {
-                        use alloy::eips::eip2718::Encodable2718;
-                        provider
-                            .send_raw_transaction(&envelope.encoded_2718())
-                            .await
-                            .map(|p| *p.tx_hash())
-                            .map_err(|e| e.to_string())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
+    for (i, call) in calls.iter().enumerate() {
+        if let Some(prev) = previous && let Err(e) = wait_for_receipt(&provider, prev).await {
+            if let Some(bundle) = d.bundles.lock().unwrap().get_mut(&id) {
+                bundle.error = Some(format!("call {}: {e}", i - 1));
             }
-            Err(e) => Err(format!("estimation failed: {}", RpcError::from_transport(e).message)),
-        };
+            return;
+        }
+        let result = send_call(&d, &provider, &wallet, &template, call).await;
         let mut bundles = d.bundles.lock().unwrap();
-        let Some(bundle) = bundles.get_mut(&batch.id) else { return };
+        let Some(bundle) = bundles.get_mut(&id) else { return };
         match result {
             Ok(hash) => {
-                tracing::info!(bundle = batch.id, call = i, %hash, "batch call sent");
+                tracing::info!(bundle = id, call = i, %hash, "batch call sent");
                 bundle.hashes.push(hash);
                 previous = Some(hash);
-                nonce += 1;
             }
             Err(e) => {
-                tracing::warn!(bundle = batch.id, call = i, error = e, "batch stopped");
+                tracing::warn!(bundle = id, call = i, error = e, "batch stopped");
                 bundle.error = Some(format!("call {i}: {e}"));
                 return;
             }
@@ -430,14 +427,42 @@ async fn run_sequential(
     }
 }
 
-async fn wait_for_receipt(provider: &DynProvider, hash: B256) {
-    let deadline = tokio::time::Instant::now() + RECEIPT_WAIT;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(_)) = provider.get_transaction_receipt(hash).await {
-            return;
+async fn send_call(
+    d: &Daemon, provider: &DynProvider, wallet: &EthereumWallet, template: &TransactionRequest, call: &BatchCall,
+) -> Result<B256, String> {
+    use alloy::eips::eip2718::Encodable2718;
+    let from = template.from.ok_or("missing sender")?;
+    let chain_id = template.chain_id.ok_or("missing chain id")?;
+    let _sender = d.lock_sender(from, chain_id).await;
+    let nonce = provider.get_transaction_count(from).pending().await.map_err(|e| e.to_string())?;
+    let mut req = TransactionRequest {
+        from: Some(from),
+        to: Some(TxKind::Call(call.to)),
+        value: Some(call.value),
+        input: call.data.clone().into(),
+        chain_id: Some(chain_id),
+        nonce: Some(nonce),
+        gas_price: template.gas_price,
+        max_fee_per_gas: template.max_fee_per_gas,
+        max_priority_fee_per_gas: template.max_priority_fee_per_gas,
+        ..Default::default()
+    };
+    req.gas = Some(provider.estimate_gas(req.clone()).await
+        .map_err(|e| format!("estimation failed: {}", RpcError::from_transport(e).message))?);
+    let envelope = req.build(wallet).await.map_err(|e| e.to_string())?;
+    provider.send_raw_transaction(&envelope.encoded_2718()).await
+        .map(|p| *p.tx_hash()).map_err(|e| e.to_string())
+}
+
+async fn wait_for_receipt(provider: &DynProvider, hash: B256) -> Result<(), String> {
+    tokio::time::timeout(RECEIPT_WAIT, async {
+        loop {
+            if let Ok(Some(receipt)) = provider.get_transaction_receipt(hash).await {
+                return if receipt.status() { Ok(()) } else { Err(format!("{hash} reverted")) };
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    }).await.map_err(|_| format!("timed out waiting for {hash}"))?
 }
 
 /// `wallet_getCallsStatus`.
@@ -471,7 +496,7 @@ pub async fn status(d: &Daemon, origin: &str, id: &str) -> Result<Value, RpcErro
     let status = if !all_mined {
         100
     } else if bundle.error.is_some() {
-        if bundle.hashes.is_empty() { 400 } else { 600 }
+        if bundle.hashes.is_empty() { 400 } else if succeeded == 0 { 500 } else { 600 }
     } else if bundle.hashes.len() < bundle.total {
         100
     } else if succeeded == receipts.len() {
@@ -520,6 +545,53 @@ pub async fn capabilities(d: &Daemon, account: Address, chains: Option<Vec<u64>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outstanding_request_reserves_id_until_dropped() {
+        let (d, _) = Daemon::mock();
+        let from = Some(Address::repeat_byte(1));
+        let params = json!({"chainId": "0x1", "id": "test", "calls": [{"to": Address::repeat_byte(2)}]});
+        let first = parse(&d, from, &params).await.unwrap();
+        assert_eq!(parse(&d, from, &params).await.err().unwrap().code, 5720);
+        drop(first);
+        assert!(parse(&d, from, &params).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn sequential_refreshes_nonce_and_stops_on_revert() {
+        let (d, rpc) = Daemon::mock();
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        let from = key.address();
+        let to = Address::repeat_byte(2);
+        let call = BatchCall { to, value: U256::ZERO, data: Bytes::new(), view: CallView::default() };
+        let template = TransactionRequest {
+            from: Some(from), chain_id: Some(1), nonce: Some(1), gas_price: Some(10), ..Default::default()
+        };
+        let hash = B256::repeat_byte(3);
+        d.bundles.lock().unwrap().insert("test".into(), Bundle {
+            origin: "app".into(), chain_id: 1, atomic: false, total: 2, hashes: vec![], error: None, safe: None,
+        });
+        rpc.push_success(&"0x7");
+        rpc.push_success(&"0x5208");
+        rpc.push_success(&hash);
+        let receipt = json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockNumber": "0x1", "blockHash": B256::ZERO,
+            "from": from, "to": to, "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "effectiveGasPrice": "0xa",
+            "status": "0x0", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256)),
+        });
+        rpc.push_success(&receipt);
+        let run = run_sequential(d.clone(), "test".into(), vec![call; 2], template, WalletSigner::Local(key), d.provider(1).unwrap());
+        tokio::time::timeout(Duration::from_secs(2), run).await.unwrap();
+        let requests = rpc.requests();
+        assert_eq!(requests.len(), 4);
+        let estimate: Value = serde_json::from_str(requests[1].params().unwrap().get()).unwrap();
+        assert_eq!(estimate[0]["nonce"], "0x7");
+        assert_eq!(requests[3].method(), "eth_getTransactionReceipt");
+        rpc.push_success(&receipt);
+        let result = status(&d, "app", "test").await.unwrap();
+        assert_eq!(result["status"], 500);
+        assert!(result["capabilities"]["rahakott"]["error"].as_str().unwrap().contains("reverted"));
+    }
 
     #[test]
     fn atomic_status_follows_delegation() {

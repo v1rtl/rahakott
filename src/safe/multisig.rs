@@ -524,8 +524,8 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         signed.push(owner);
     }
     if !signed.is_empty() {
-        d.state.lock().unwrap().safe_txs.insert(ptx.hash, ptx.pending());
-        d.save_state();
+        d.update_state(|state| Ok(state.safe_txs.insert(ptx.hash, ptx.pending())))
+            .map_err(|e| (e, None))?;
     }
 
     let mut notes = vec![];
@@ -594,8 +594,7 @@ async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<(), String>
     };
     match ptx.tx.nonce.cmp(&nonce) {
         std::cmp::Ordering::Less => {
-            d.state.lock().unwrap().safe_txs.remove(&ptx.hash);
-            d.save_state();
+            d.update_state(|state| Ok(state.safe_txs.remove(&ptx.hash))).map_err(|e| e.message)?;
             Err(format!("{} is already at nonce {nonce}, so nonce {} was executed or replaced", ptx.label, ptx.tx.nonce))
         }
         std::cmp::Ordering::Greater => {
@@ -623,8 +622,10 @@ async fn propose(d: &Daemon, params: &ApproveParams, ptx: &PreparedSafeTx, propo
     let signature = Bytes::from(signature.as_bytes().to_vec());
     service.propose(ptx.safe, &ptx.tx, ptx.hash, proposer, &signature, &format!("rahakott ({})", ptx.origin)).await?;
     // The service may not list the proposal yet when the next request arrives.
-    d.state.lock().unwrap().safe_txs.entry(ptx.hash).or_insert_with(|| ptx.pending());
-    d.save_state();
+    d.update_state(|state| {
+        state.safe_txs.entry(ptx.hash).or_insert_with(|| ptx.pending());
+        Ok(())
+    }).map_err(|e| ControlError::new(format!("proposal submitted, but {}", e.message)))?;
     tracing::info!(safe = %ptx.safe, safe_tx_hash = %ptx.hash, %proposer, "safe transaction proposed");
     Ok((json!(ptx.hash), json!({ "safeTxHash": ptx.hash, "proposedBy": proposer, "chainId": ptx.chain_id })))
 }
@@ -742,6 +743,7 @@ async fn execute_from(d: &Arc<Daemon>, params: &ApproveParams, ptx: &mut Prepare
 /// Prepares, signs and sends a transaction from a keystore account, with the approval's fee edits.
 async fn send(d: &Daemon, params: &ApproveParams, signer: WalletSigner, chain_id: u64, to: Address, data: Bytes) -> Result<B256, String> {
     let from = signer.address();
+    let _sender = d.lock_sender(from, chain_id).await;
     let request = TransactionRequest::default().from(from).to(to).input(data.into());
     let prepared = tx::prepare(d, request, chain_id, true, Default::default()).await.map_err(|e| e.message)?;
     let (prepared, _) = params.overrides.apply(&prepared)?;

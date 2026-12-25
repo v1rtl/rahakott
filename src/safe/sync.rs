@@ -166,7 +166,7 @@ impl Daemon {
             return Err(ControlError::new(format!("RPC returned no code for deployed Safe {safe}")));
         }
         if on_chain.is_some() && account.chains.get(&chain_id) == Some(&ChainState::Counterfactual) {
-            self.mark_deployed(safe, chain_id);
+            self.mark_deployed(safe, chain_id)?;
         }
         let (nonce, threshold, owners) = match &on_chain {
             Some(c) => (U256::from(c.nonce), c.threshold, c.owners.clone()),
@@ -197,17 +197,15 @@ impl Daemon {
         }
         let queue_unavailable = !errors.is_empty();
         let complete = on_chain.is_none() || (service.is_some() && !queue_unavailable);
-        let (held, pruned) = {
-            let mut state = self.state.lock().unwrap();
-            let before = state.safe_txs.len();
-            state.safe_txs.retain(|_, p| !(p.safe == safe && p.chain_id == chain_id && p.tx.nonce < nonce));
-            let held: Vec<_> = state.safe_txs.values().filter(|p| p.safe == safe && p.chain_id == chain_id).cloned().collect();
-            (held, state.safe_txs.len() != before)
-        };
-        if pruned {
-            self.save_state();
+        let held: Vec<_> = self.state.lock().unwrap().safe_txs.values()
+            .filter(|p| p.safe == safe && p.chain_id == chain_id).cloned().collect();
+        if held.iter().any(|p| p.tx.nonce < nonce) {
+            self.update_state(|state| {
+                state.safe_txs.retain(|_, p| !(p.safe == safe && p.chain_id == chain_id && p.tx.nonce < nonce));
+                Ok(())
+            })?;
         }
-        for mut p in held {
+        for mut p in held.into_iter().filter(|p| p.tx.nonce >= nonce) {
             let hash = p.tx.hash(chain_id, safe);
             p.signatures.retain(|owner, sig| safe_tx::valid_signature(hash, &owners, *owner, sig));
             if let Some(entry) = waiting.get_mut(&hash) {

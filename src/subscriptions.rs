@@ -78,16 +78,17 @@ pub async fn start(
     tokio::spawn(async move {
         tokio::pin!(cancelled);
         let mut poller = poller;
-        loop {
+        'poll: loop {
             tokio::select! {
                 _ = &mut cancelled => break,
+                _ = out.closed() => break,
                 _ = tokio::time::sleep(interval) => {}
             }
             match poller.poll(&d, chain_id).await {
                 Ok(results) => {
                     for result in results {
                         if out.send(notification(&sub_id, result)).is_err() {
-                            return;
+                            break 'poll;
                         }
                     }
                 }
@@ -121,10 +122,13 @@ impl Poller {
                         for key in ["transactions", "uncles", "withdrawals", "size", "totalDifficulty"] {
                             block.remove(key);
                         }
+                    } else {
+                        return Err(RpcError::internal(format!("missing block {number}")));
                     }
                     heads.push(block);
-                    *last = number;
                 }
+                // A failed poll discards the entire vector, so commit only a complete range.
+                *last = (*last).max(head);
                 Ok(heads)
             }
             Self::Logs { last, filter } => {
@@ -159,4 +163,43 @@ fn notification(sub_id: &str, result: Value) -> String {
         "params": { "subscription": sub_id, "result": result }
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_head_range_replays_from_the_first_undelivered_block() {
+        let (d, rpc) = Daemon::mock();
+        let mut poller = Poller::Heads { last: 10 };
+        let first = json!({"number": "0xb"});
+        let second = json!({"number": "0xc"});
+        rpc.push_success(&"0xc");
+        rpc.push_success(&first);
+        rpc.push_failure_msg("temporary failure");
+        assert!(poller.poll(&d, 1).await.is_err());
+        rpc.push_success(&"0xc");
+        rpc.push_success(&first);
+        rpc.push_success(&second);
+        assert_eq!(poller.poll(&d, 1).await.unwrap(), vec![first, second]);
+    }
+
+    #[tokio::test]
+    async fn closing_output_uninstalls_pending_filter() {
+        let (d, rpc) = Daemon::mock();
+        let (out, rx) = mpsc::unbounded_channel();
+        rpc.push_success(&"0x42");
+        rpc.push_success(&true);
+        drop(rx);
+        let _cancel = start(&d, 1, vec![json!("newPendingTransactions")], "sub".into(), out).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while rpc.requests().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let requests = rpc.requests();
+        assert_eq!(requests[1].method(), "eth_uninstallFilter");
+        assert_eq!(requests[1].params().unwrap().get(), r#"["0x42"]"#);
+    }
 }

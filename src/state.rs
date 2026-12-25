@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Everything the daemon remembers between runs. Holds no secrets.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub selected: Option<Address>,
