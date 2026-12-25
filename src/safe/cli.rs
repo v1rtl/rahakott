@@ -895,7 +895,9 @@ fn print_queue(queue: &Value) {
             chain["threshold"],
             chain["owners"],
         );
-        if txs.is_empty() {
+        if chain["queueUnavailable"] == true {
+            println!("  {}", style("remote queue unavailable; showing local transactions only").yellow());
+        } else if txs.is_empty() {
             println!("  {}", style("nothing waiting").dim());
         }
         for tx in txs {

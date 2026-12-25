@@ -83,3 +83,5 @@ If a signer or the gas payer is locked, `queue approve` asks for its keystore
 password and unlocks it for that approval only.
 
 Configuration: `~/.config/rahakott/config.toml`. See `rahakott --help` for all commands.
+
+`rahakott safe queue` reads the Safe Transaction Service on demand, even without an API key. To automatically discover remote proposals in the approval queue, export `SAFE_API_KEY` or set `safe_api_key` in `config.toml` and restart the daemon. It syncs every `safe_poll_secs` seconds (default 60, minimum 10). When Safe reports zero requests left, the daemon pauses requests against that quota until the reported reset.

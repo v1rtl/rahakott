@@ -74,7 +74,7 @@ async fn sync(d: &Arc<Daemon>, missing: &mut HashSet<u64>) {
             let mut queued = vec![];
             let mut incomplete = false;
             if on_chain.is_some()
-                && let Some(service) = d.safe_services.tx_service(chain_id)
+                && let Some(service) = d.safe_services.background_tx_service(chain_id)
             {
                 match service.queued(safe, nonce).await {
                     Ok(txs) => queued = txs,
@@ -369,6 +369,7 @@ impl Daemon {
             "nonce": nonce.to_string(),
             "threshold": threshold,
             "owners": owners.len(),
+            "queueUnavailable": error.is_some(),
             "txs": txs,
         });
         Ok((queue, error))

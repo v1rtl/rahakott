@@ -1,6 +1,9 @@
 //! Rate-limited JSON requests to third-party APIs.
 
-use std::time::Duration;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use serde::de::DeserializeOwned;
 
@@ -9,19 +12,55 @@ use serde::de::DeserializeOwned;
 pub struct Gate {
     interval: Duration,
     next: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    quota: Option<MonthlyQuota>,
+}
+
+struct MonthlyQuota {
+    reset: Mutex<Option<Instant>>,
+    hint: &'static str,
+}
+
+impl MonthlyQuota {
+    fn error(&self) -> Option<String> {
+        let remaining = self.reset.lock().unwrap().as_ref()?.checked_duration_since(Instant::now())?;
+        let secs = remaining.as_secs() + 1;
+        Some(format!("monthly quota exhausted (HTTP 429); resets in {}h {}m {}s{}", secs / 3600, secs / 60 % 60, secs % 60, self.hint))
+    }
+
+    fn observe(&self, headers: &reqwest::header::HeaderMap, api: &str) -> bool {
+        let number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+        if number("x-ratelimit-remaining") != Some(0) {
+            return false;
+        }
+        if let Some(seconds) = number("x-ratelimit-reset")
+            && let Some(at) = Instant::now().checked_add(Duration::from_secs(seconds))
+        {
+            *self.reset.lock().unwrap() = Some(at);
+        }
+        tracing::warn!(api, reset_secs = number("x-ratelimit-reset"), "monthly quota exhausted{}", self.hint);
+        true
+    }
 }
 
 impl Gate {
     pub const fn new(interval: Duration) -> Self {
-        Self { interval, next: tokio::sync::Mutex::const_new(None) }
+        Self { interval, next: tokio::sync::Mutex::const_new(None), quota: None }
     }
 
-    pub async fn wait(&self) {
+    pub const fn with_monthly_quota(interval: Duration, hint: &'static str) -> Self {
+        Self { interval, next: tokio::sync::Mutex::const_new(None), quota: Some(MonthlyQuota { reset: Mutex::new(None), hint }) }
+    }
+
+    async fn wait(&self) -> Result<(), String> {
         let mut next = self.next.lock().await;
+        if let Some(error) = self.quota.as_ref().and_then(MonthlyQuota::error) {
+            return Err(error);
+        }
         if let Some(at) = *next {
             tokio::time::sleep_until(at).await;
         }
         *next = Some(tokio::time::Instant::now() + self.interval);
+        Ok(())
     }
 }
 
@@ -54,9 +93,16 @@ pub async fn send(
     let mut backoff = Duration::from_secs(1);
     let mut retries = API_RETRIES;
     loop {
-        gate.wait().await;
+        gate.wait().await.map_err(|e| format!("{api}: {e}"))?;
         let response = request().send().await.map_err(error)?;
         let status = response.status();
+        if let Some(quota) = &gate.quota
+            && quota.observe(response.headers(), api)
+            && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            let reason = quota.error().unwrap_or_else(|| format!("monthly quota exhausted (HTTP 429){}", quota.hint));
+            return Err(format!("{api}: {reason}"));
+        }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS && retries > 0 {
             tracing::debug!(api, ?backoff, "rate limited, retrying");
             retries -= 1;
@@ -100,6 +146,24 @@ fn api_message(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn monthly_quota_blocks_requests_until_reset() {
+        let gate = Gate::with_monthly_quota(Duration::ZERO, "; set SAFE_API_KEY");
+        let quota = gate.quota.as_ref().unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "86400".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "1".parse().unwrap());
+        assert!(!quota.observe(&headers, "Safe"));
+        gate.wait().await.unwrap();
+
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert!(quota.observe(&headers, "Safe"));
+        let error = send(&gate, "Safe", || panic!("unexpected network request"), false).await.unwrap_err();
+        assert!(error.contains("monthly quota exhausted") && error.contains("SAFE_API_KEY"));
+        *quota.reset.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        gate.wait().await.unwrap();
+    }
 
     #[test]
     fn reads_api_messages() {

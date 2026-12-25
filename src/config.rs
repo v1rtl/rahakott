@@ -230,7 +230,7 @@ pub struct Config {
     /// Safe API key (developer.safe.global); falls back to `SAFE_API_KEY`. Keyless requests are
     /// rate-limited harder.
     pub safe_api_key: Option<String>,
-    /// How often the Safes' queues are checked for transactions to sign or execute.
+    /// Seconds between Safe syncs. Only poll the Transaction Service with an API key.
     pub safe_poll_secs: u64,
     /// `[chains.<id>]` entries, applied over the built-in chains.
     #[serde(rename = "chains")]
