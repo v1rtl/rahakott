@@ -2,6 +2,10 @@
 name = "rahakott"
 version = "0.0.4"
 edition = "2024"
+description = "An Ethereum CLI wallet with local key storage and human-readable transaction previews"
+license = "MIT"
+repository = "https://github.com/v1rtl/rahakott"
+include = ["/src", "/tests/fixtures", "/README.md", "/LICENSE", "/Cargo.lock"]
 
 [dependencies]
 aes = "0.8"
