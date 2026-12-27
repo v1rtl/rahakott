@@ -144,6 +144,7 @@ pub struct Daemon {
     pub bundles: Mutex<HashMap<String, Bundle>>,
     pub pending_bundles: Mutex<std::collections::HashSet<String>>,
     pub events: broadcast::Sender<WalletEvent>,
+    pub wallet_snapshots: Mutex<Option<tokio::sync::watch::Sender<Value>>>,
     /// Wakes the balance tracker early (token added, account switched).
     pub assets_refresh: tokio::sync::Notify,
     pub token_list: Mutex<Arc<tokenlist::Tokens>>,
@@ -204,6 +205,7 @@ impl Daemon {
             state: Mutex::new(state),
             keyring: Mutex::default(),
             events: broadcast::channel(64).0,
+            wallet_snapshots: Mutex::default(),
             assets_refresh: Default::default(),
             token_list: Mutex::new(Arc::new(tokenlist::load(&paths.token_list))),
             safe_services: safe::api::Services::new(config.safe_api_key(), config.safe_services && !config.offline),
@@ -286,6 +288,18 @@ impl Daemon {
             None => None,
         };
         self.queue.push(new, chain, account_name)
+    }
+
+    pub async fn push_dapp(&self, new: NewItem) -> Result<Waiter, RpcError> {
+        let account = new.account.ok_or_else(|| RpcError::unauthorized("Missing account"))?;
+        let chain = self.chain_label(new.chain_id);
+        let name = self.ens.name(self, account, new.chain_id).await;
+        // Preparation can outlive a connection. Serialize this last check and insertion with revocation.
+        let state = self.state.lock().unwrap();
+        if !state.is_permitted(account, &new.origin) {
+            return Err(RpcError::unauthorized("Account disconnected"));
+        }
+        Ok(self.queue.push_scoped(new, chain, name, true))
     }
 
     pub fn provider(&self, chain_id: u64) -> Result<DynProvider, RpcError> {
@@ -495,13 +509,14 @@ impl Daemon {
     }
 
     pub fn disconnect_account(&self, account: Option<Address>, origin: &str) -> Result<String, ControlError> {
-        self.update_state(|state| {
+        let account = self.update_state(|state| {
             let account = account.or(state.selected).ok_or_else(|| ControlError::new("no account selected"))?;
             if state.permissions.get_mut(&account).and_then(|p| p.remove(origin)).is_none() {
                 return Err(ControlError::new(format!("{} is not connected", rpc::origin_label(origin))));
             }
-            Ok(())
+            Ok(account)
         })?;
+        self.queue.revoke(account, origin);
         self.emit(WalletEvent::AccountsChanged);
         Ok(origin.to_owned())
     }
@@ -758,6 +773,12 @@ impl Daemon {
         } else {
             self.queue.claim(params.id, params.revision)?
         };
+        if item.requires_grant && !item.account.is_some_and(|a| self.state.lock().unwrap().is_permitted(a, &item.origin)) {
+            if let Some(account) = item.account {
+                self.queue.revoke(account, &item.origin);
+            }
+            return Err(ControlError::new("Account disconnected"));
+        }
         let mut result = self.approve_inner(&params, payload).await;
         if params.dry_run
             && let Ok((_, preview)) = &mut result

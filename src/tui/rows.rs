@@ -100,8 +100,17 @@ impl App {
     // The service also returns proposals we cannot act on. Prefer live queue entries by hash.
     pub fn safe_rows(&self) -> Vec<Row> {
         let mut rows = vec![];
+        let mismatches: std::collections::BTreeSet<_> = self.safe_results.iter()
+            .flat_map(|s| s["chains"].as_array().into_iter().flatten())
+            .flat_map(|c| c["txs"].as_array().into_iter().flatten())
+            .filter(|t| t["hashMismatch"] == true)
+            .map(|t| text(&t["safeTxHash"]))
+            .collect();
         for item in self.items.values().filter(|i| i.kind == Kind::SafeQueued) {
             let data = &item.data;
+            if mismatches.contains(text(&data["safeTxHash"])) {
+                continue;
+            }
             let nonce = serde_json::from_value::<U256>(data["tx"]["nonce"].clone()).unwrap_or_default();
             let safe = self
                 .accounts()
@@ -128,7 +137,8 @@ impl App {
             for chain in result["chains"].as_array().into_iter().flatten() {
                 let name = text(&chain["chain"]);
                 for tx in chain["txs"].as_array().into_iter().flatten() {
-                    if !tx["queueId"].is_null() || self.items.values().any(|i| i.data["safeTxHash"] == tx["safeTxHash"])
+                    let mismatch = tx["hashMismatch"] == true;
+                    if !mismatch && (!tx["queueId"].is_null() || self.items.values().any(|i| i.data["safeTxHash"] == tx["safeTxHash"]))
                     {
                         continue;
                     }
@@ -137,7 +147,7 @@ impl App {
                     rows.push((
                         (safe, name, nonce),
                         Row {
-                            key: text(&tx["safeTxHash"]).to_owned(),
+                            key: if mismatch { format!("warning:{}", text(&tx["safeTxHash"])) } else { text(&tx["safeTxHash"]).to_owned() },
                             label: format!(
                                 "{safe}  {name}  nonce {nonce}  {signed}/{}  {}  {}",
                                 chain["threshold"],

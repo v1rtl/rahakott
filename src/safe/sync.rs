@@ -189,7 +189,9 @@ impl Daemon {
                         let signatures = safe_tx::confirmations(hash, &owners, &t.confirmations);
                         let claimed = (hash != t.safe_tx_hash).then_some(t.safe_tx_hash);
                         let pending = PendingSafeTx { safe, chain_id, tx, signatures, origin: "safe".into() };
-                        waiting.insert(hash, Waiting { pending, proposed: true, held: false, claimed });
+                        if !waiting.get(&hash).is_some_and(|w| w.claimed.is_some()) {
+                            waiting.insert(hash, Waiting { pending, proposed: true, held: false, claimed });
+                        }
                     }
                 }
                 Err(err) => errors.push(err),
@@ -224,6 +226,9 @@ impl Daemon {
         };
         for (&hash, w) in &waiting {
             let old = existing.remove(&hash);
+            if !w.check_hash(self, old.as_ref().map(|(id, _)| *id)) {
+                continue;
+            }
             if execution_pending(self, chain_id, hash).await {
                 if let Some((id, _)) = old {
                     retire(self, id, "execution pending");
@@ -274,11 +279,11 @@ impl Daemon {
                 let keyring = self.keyring.lock().unwrap();
                 missing.iter().copied().filter(|o| keyring.contains(*o)).collect()
             };
-            let ready = signed.len() >= threshold as usize && tx.nonce == nonce;
+            let ready = w.claimed.is_none() && signed.len() >= threshold as usize && tx.nonce == nonce;
             let queue_id = queued
                 .iter()
                 .find(|i| {
-                    matches!(i.kind, Kind::SafeQueued | Kind::SafeTx)
+                    w.claimed.is_none() && matches!(i.kind, Kind::SafeQueued | Kind::SafeTx)
                         && i.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok()) == Some(hash)
                 })
                 .map(|i| i.id);
@@ -299,6 +304,7 @@ impl Daemon {
                 }
             }
             let status = match () {
+                _ if w.claimed.is_some() => "⚠ hash mismatch — don't sign".to_owned(),
                 _ if ready => "ready to execute".to_owned(),
                 _ if signed.len() >= threshold as usize => {
                     let last = tx.nonce.saturating_sub(U256::ONE);
@@ -317,7 +323,8 @@ impl Daemon {
                 "tx": tx,
                 "signed": signed,
                 "missing": missing,
-                "canSign": local,
+                "hashMismatch": w.claimed.is_some(),
+                "canSign": if w.claimed.is_some() { vec![] } else { local },
                 "ready": ready,
                 "status": status,
                 "proposed": w.proposed,
@@ -340,6 +347,19 @@ impl Daemon {
             "txs": txs,
         });
         Ok((queue, errors))
+    }
+}
+
+impl Waiting {
+    fn check_hash(&self, d: &Daemon, existing: Option<u64>) -> bool {
+        if self.claimed.is_none() {
+            return true;
+        }
+        if let Some(id) = existing {
+            let reason = "Safe Transaction Service hash mismatch";
+            d.queue.invalidate(|item| item.id == id, RpcError::rejected(reason), reason);
+        }
+        false
     }
 }
 
@@ -472,6 +492,28 @@ mod tests {
         assert_eq!(preview["details"], json!(item.details));
         let (other_id, _) = d.queue.safe_queued().into_iter().find(|(_, tx)| tx.hash == other).unwrap();
         assert!(d.queue.get(other_id).unwrap().0.summary.contains("0/1 signed"));
+    }
+
+    #[tokio::test]
+    async fn mismatched_service_hash_retires_an_existing_offer_and_cannot_requeue() {
+        let d = test_daemon(Address::repeat_byte(1)).await;
+        let safe = d.resolve_safe("test").unwrap().0;
+        let tx = SafeTx::new(Address::repeat_byte(4), U256::ONE, Bytes::new(), safe_tx::CALL, U256::ZERO);
+        let hash = tx.hash(10, safe);
+        let mut waiting = Waiting {
+            pending: PendingSafeTx { safe, chain_id: 10, tx, signatures: BTreeMap::new(), origin: "safe".into() },
+            proposed: true, held: false, claimed: None,
+        };
+        offer(&d, hash, &waiting, None).await.unwrap();
+        let old = d.queue.safe_queued().pop().unwrap();
+        let id = old.0;
+        let (claimed, _) = d.queue.claim(id, None).unwrap();
+        waiting.claimed = Some(B256::ZERO);
+        assert!(!waiting.check_hash(&d, Some(id)));
+        d.queue.release(claimed, None, None);
+        assert!(d.queue.claim(id, None).is_err());
+        assert!(!waiting.check_hash(&d, None));
+        assert!(d.queue.list().is_empty());
     }
 
     #[tokio::test]

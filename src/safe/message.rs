@@ -297,6 +297,7 @@ fn preview(d: &Daemon, pm: &PreparedSafeMessage, signers: &[Address]) -> Value {
         "safe": {
             "address": pm.safe,
             "message": true,
+            "unshared": pm.unshared,
             "threshold": pm.threshold,
             "signed": pm.signatures.keys().collect::<Vec<_>>(),
             "local": local,

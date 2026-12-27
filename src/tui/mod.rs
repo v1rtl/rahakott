@@ -58,7 +58,6 @@ enum Mode {
 }
 
 enum ResultEvent {
-    Independent(Result<String>),
     Preview(u64, Result<Action>),
     Submitted(Result<String>),
     Safes(u64, Vec<Value>),
@@ -92,6 +91,7 @@ struct App {
     notices: VecDeque<String>,
     shown_since: Option<Instant>,
     jobs: JoinSet<ResultEvent>,
+    pending_changes: JoinSet<Result<String>>,
 }
 
 impl App {
@@ -199,7 +199,7 @@ impl App {
                     for result in &mut self.safe_results {
                         for chain in result["chains"].as_array_mut().into_iter().flatten() {
                             if let Some(txs) = chain["txs"].as_array_mut() {
-                                txs.retain(|tx| tx["safeTxHash"] != *hash);
+                                txs.retain(|tx| tx["hashMismatch"] == true || tx["safeTxHash"] != *hash);
                             }
                         }
                     }
@@ -238,9 +238,6 @@ impl App {
 
     fn finish(&mut self, result: ResultEvent) {
         match result {
-            ResultEvent::Independent(outcome) => {
-                self.notify(outcome.unwrap_or_else(|e| e.to_string()));
-            }
             ResultEvent::Safes(generation, results) => {
                 if generation != self.safe_generation {
                     return;
@@ -311,7 +308,7 @@ impl App {
         }
         if matches!(action.method, "lock" | "disconnect_account") {
             let future = action.submit(paths.clone(), instance);
-            self.jobs.spawn(async move { ResultEvent::Independent(future.await) });
+            self.pending_changes.spawn(future);
             return;
         }
         self.submitted = action.params["id"].as_u64().map(|id| Submission { instance: instance.clone(), id });
@@ -319,6 +316,22 @@ impl App {
             Some(if action.ledger { "Confirm on your Ledger…".into() } else { format!("{}…", action.title) });
         let future = action.submit(paths.clone(), instance);
         self.jobs.spawn(async move { ResultEvent::Submitted(future.await) });
+    }
+
+    async fn drain_changes(&mut self) -> Result<()> {
+        let mut errors = vec![];
+        let drain = async {
+            while let Some(result) = self.pending_changes.join_next().await {
+                if let Err(e) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                    errors.push(e.to_string());
+                }
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), drain).await.is_err() {
+            errors.push("timed out waiting for the daemon; verify the wallet state".into());
+        }
+        ensure!(errors.is_empty(), "Lock or disconnect failed: {}", errors.join("; "));
+        Ok(())
     }
 
     fn select(&mut self, rows: &[Row], index: usize) {
@@ -563,6 +576,7 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, paths: Paths) -> Re
                 }
             }
             Some(result) = app.jobs.join_next() => app.finish(result?),
+            Some(result) = app.pending_changes.join_next() => app.notify(result?.unwrap_or_else(|e| e.to_string())),
             event = events.next() => {
                 let Some(event) = event else {break};
                 if let Event::Key(key) = event? && key.kind == KeyEventKind::Press {
@@ -572,5 +586,5 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, paths: Paths) -> Re
             }
         }
     }
-    Ok(())
+    app.drain_changes().await
 }

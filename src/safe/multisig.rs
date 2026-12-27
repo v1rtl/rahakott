@@ -122,6 +122,9 @@ pub async fn enqueue(
         && let Some(service) = d.safe_services.tx_service(chain_id)
         && let Ok(known) = service.transaction(hash).await
     {
+        if known.safe != safe || known.safe_tx_hash != hash || known.safe_tx().hash(chain_id, safe) != hash {
+            return Err(RpcError::internal("Safe Transaction Service hash mismatch"));
+        }
         proposed = true;
         signatures = safe_tx::confirmations(hash, &owners, &known.confirmations);
     }
@@ -129,7 +132,7 @@ pub async fn enqueue(
     prepared.proposer = proposer;
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
-    let waiter = d.push(NewItem {
+    let new = NewItem {
         kind: Kind::SafeTx,
         origin: origin.into(),
         method: method.into(),
@@ -140,7 +143,8 @@ pub async fn enqueue(
         data: prepared.data(),
         payload: Payload::SafeTx(Box::new(prepared)),
         dedupe: dapp.is_none().then(|| format!("safe-propose:{hash}")),
-    }).await;
+    };
+    let waiter = if dapp.is_some() { d.push_dapp(new).await? } else { d.push(new).await };
     Ok((waiter, hash))
 }
 
@@ -470,6 +474,9 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         Some(Executor::Account(from)) => Some(executor_info(d, &ptx, from).await.map_err(|e| (ControlError::new(e), None))?),
         _ => None,
     };
+    if executor.is_some() {
+        check_nonce(d, &mut ptx, !params.dry_run).await.map_err(|e| (ControlError::new(e), None))?;
+    }
     if params.dry_run {
         return Ok((Value::Null, preview(d, &ptx, payer_info).await));
     }
@@ -497,6 +504,18 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
         Some(signers) => signers.clone(),
         None => default_signers(d, &ptx.owners, &ptx.signatures, ptx.threshold),
     };
+    if let Some(executor) = executor {
+        let mut available = ptx.signatures.keys().copied().collect::<std::collections::BTreeSet<_>>();
+        available.extend(signers.iter().copied().filter(|o| ptx.owners.contains(o)));
+        let direct = ptx.deployed || d.safe(ptx.safe).and_then(|s| s.config)
+            .is_some_and(|c| matches!(c.deployer, Deployer::Createx { .. }));
+        if let Executor::Account(sender) = executor && direct && ptx.owners.contains(&sender) {
+            available.insert(sender);
+        }
+        if available.len() < ptx.threshold as usize {
+            return Err(err("More owner signatures needed before execution".into(), &ptx));
+        }
+    }
     let mut signed = vec![];
     for owner in signers {
         if !ptx.owners.contains(&owner) {
@@ -529,12 +548,13 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
     }
 
     let mut notes = vec![];
+    let mut published = false;
     if !signed.is_empty()
         && ptx.deployed
         && let Some(service) = d.safe_services.tx_service(ptx.chain_id)
     {
         match share(&service, &mut ptx, &signed).await {
-            Ok(()) => {}
+            Ok(()) => published = true,
             Err(e) if executor.is_some() => notes.push(format!("the Safe Transaction Service refused the signatures: {e}")),
             Err(e) => return Err(err(format!("signed, but the Safe Transaction Service refused it: {e}"), &ptx)),
         }
@@ -553,12 +573,12 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
             }),
         ));
     };
-    if let Err(e) = check_nonce(d, &mut ptx).await {
-        return Err(err(e, &ptx));
-    }
-    let result = match payer {
-        Some(signer) => execute_from(d, params, &mut ptx, signer).await,
-        None => execute_relay(d, &mut ptx).await,
+    let result = match check_nonce(d, &mut ptx, true).await {
+        Err(e) => Err(e),
+        Ok(()) => match payer {
+            Some(signer) => execute_from(d, params, &mut ptx, signer).await,
+            None => execute_relay(d, &mut ptx).await,
+        },
     };
     match result {
         Ok(hash) => {
@@ -577,13 +597,23 @@ pub async fn approve(d: &Arc<Daemon>, params: &ApproveParams, mut ptx: PreparedS
                 }),
             ))
         }
+        Err(e) if !signed.is_empty() => {
+            let shared = if !notes.is_empty() {
+                format!("; {}", notes.join("; "))
+            } else if published {
+                "; signatures shared with the Safe Transaction Service".to_owned()
+            } else {
+                String::new()
+            };
+            Err(err(format!("Signed {}{shared}, but execution failed: {e}", ptx.hash), &ptx))
+        }
         Err(e) => Err(err(e, &ptx)),
     }
 }
 
 /// Checks the transaction is the Safe's next one. The owners signed a hash with its nonce, and the
 /// Safe checks them against one with its current nonce, so any other fails as GS026.
-async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<(), String> {
+async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx, retire: bool) -> Result<(), String> {
     let nonce = match account::read(d, ptx.chain_id, ptx.safe).await? {
         Some(on_chain) => {
             ptx.deployed = true;
@@ -594,7 +624,9 @@ async fn check_nonce(d: &Daemon, ptx: &mut PreparedSafeTx) -> Result<(), String>
     };
     match ptx.tx.nonce.cmp(&nonce) {
         std::cmp::Ordering::Less => {
-            d.update_state(|state| Ok(state.safe_txs.remove(&ptx.hash))).map_err(|e| e.message)?;
+            if retire {
+                d.update_state(|state| Ok(state.safe_txs.remove(&ptx.hash))).map_err(|e| e.message)?;
+            }
             Err(format!("{} is already at nonce {nonce}, so nonce {} was executed or replaced", ptx.label, ptx.tx.nonce))
         }
         std::cmp::Ordering::Greater => {
@@ -995,7 +1027,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn executor_checked_before_signing_and_failed_execution_keeps_visible_signatures() {
+    async fn executor_and_nonce_checked_before_signing() {
         let signer = alloy::signers::local::PrivateKeySigner::random();
         let owner = signer.address();
         let d = test_daemon(owner).await;
@@ -1005,7 +1037,7 @@ pub(super) mod tests {
         d.keyring.lock().unwrap().rescan(&[], None, &BTreeMap::new(), &accounts);
         d.keyring.lock().unwrap().insert(vec![signer]);
 
-        // A future nonce fails after the signature is collected, before any broadcast.
+        // A future nonce can be signed separately, but cannot be executed yet.
         let call = (Address::repeat_byte(4), U256::ZERO, Bytes::new(), CALL);
         let queued = d.safe_propose("test", 10, call, Some(U256::from(1)), "safe send", None).await.unwrap();
         let id = queued["id"].as_u64().unwrap();
@@ -1017,15 +1049,38 @@ pub(super) mod tests {
             assert!(err.message.contains("0 ETH on optimism"), "{}", err.message);
             assert!(d.state.lock().unwrap().safe_txs.is_empty());
         }
-        let preview = d.approve(params(funded, true)).await.unwrap();
-        assert_eq!(preview["safe"]["executors"][0]["ledger"], true);
-        let err = d.approve(params(funded, false)).await.unwrap_err();
-        assert!(err.message.contains("before nonce 1"), "{}", err.message);
+        for dry_run in [true, false] {
+            let err = d.approve(params(funded, dry_run)).await.unwrap_err();
+            assert!(err.message.contains("before nonce 1"), "{}", err.message);
+            assert!(d.state.lock().unwrap().safe_txs.is_empty());
+        }
+        let (item, _) = d.queue.get(id).unwrap();
+        assert!(item.data["signatures"].as_object().unwrap().is_empty());
+        let signed = d.approve(serde_json::from_value(json!({"id":id, "signers":[owner]})).unwrap()).await.unwrap();
+        assert_eq!(signed["signed"], json!([owner]));
+        std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_execution_reports_and_retains_new_signatures() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let owner = signer.address();
+        let d = test_daemon(owner).await;
+        let payer = Address::repeat_byte(3);
+        let account = crate::ledger::LedgerAccount { address: payer, path: String::new() };
+        d.keyring.lock().unwrap().rescan(&[], None, &BTreeMap::new(), &[account]);
+        d.keyring.lock().unwrap().insert(vec![signer]);
+        let call = (Address::repeat_byte(4), U256::ZERO, Bytes::new(), CALL);
+        let queued = d.safe_propose("test", 10, call, Some(U256::ZERO), "safe send", None).await.unwrap();
+        let id = queued["id"].as_u64().unwrap();
+        let params = serde_json::from_value(json!({"id":id, "signers":[owner], "execute":payer})).unwrap();
+        let err = d.approve(params).await.unwrap_err();
+        assert!(err.message.contains("Signed") && err.message.contains("MultiSendCallOnly"), "{}", err.message);
         let (item, _) = d.queue.get(id).unwrap();
         assert!(item.summary.contains("1/1 signed"));
         assert!(item.details.contains(&("signed by".into(), owner.to_string())));
         assert_eq!(item.data["signatures"].as_object().unwrap().len(), 1);
-        let retry = d.approve(params(funded, true)).await.unwrap();
+        let retry = d.approve(serde_json::from_value(json!({"id":id, "dryRun":true})).unwrap()).await.unwrap();
         assert_eq!(retry["safe"]["signed"], json!([owner]));
         assert_eq!(retry["details"], json!(item.details));
         std::fs::remove_dir_all(d.paths.state.parent().unwrap()).unwrap();

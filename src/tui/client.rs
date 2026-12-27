@@ -32,7 +32,7 @@ impl std::fmt::Display for Incompatible {
 impl std::error::Error for Incompatible {}
 
 pub async fn handshake(c: &mut Client) -> Result<String> {
-    let response = c.call("tui_v1", json!({})).await;
+    let response = c.call("tui_v2", json!({})).await;
     match response {
         Ok(Value::String(id)) if !id.is_empty() => Ok(id),
         Err(e) if e.code == crate::daemon::ControlError::TRANSPORT => Err(e.into()),
