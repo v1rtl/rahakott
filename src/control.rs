@@ -223,7 +223,7 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
 
     let p = &req.params;
     match req.method.as_str() {
-        "instance" => {
+        "tui_v1" => {
             static ID: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
             Ok(json!(ID.to_string()))
         }
@@ -638,16 +638,16 @@ impl Client {
         mut on_progress: impl FnMut(Value),
     ) -> Result<Value, ControlError> {
         let req = serde_json::to_string(&Request { method: method.into(), params }).unwrap();
-        let io = |e: std::io::Error| ControlError::new(e.to_string());
+        let io = |e: std::io::Error| ControlError::transport(e.to_string());
         self.write.write_all(format!("{req}\n").as_bytes()).await.map_err(io)?;
         loop {
             let line = self.next_line().await?;
-            let mut value: Value = serde_json::from_str(&line).map_err(|e| ControlError::new(e.to_string()))?;
+            let mut value: Value = serde_json::from_str(&line).map_err(|e| ControlError::transport(e.to_string()))?;
             if let Some(progress) = value.get_mut("progress") {
                 on_progress(progress.take());
                 continue;
             }
-            let res: Response = serde_json::from_value(value).map_err(|e| ControlError::new(e.to_string()))?;
+            let res: Response = serde_json::from_value(value).map_err(|e| ControlError::transport(e.to_string()))?;
             return match (res.result, res.error) {
                 (_, Some(error)) => Err(error),
                 (result, None) => Ok(result.unwrap_or(Value::Null)),
@@ -659,7 +659,7 @@ impl Client {
         self.lines
             .next_line()
             .await
-            .map_err(|e| ControlError::new(e.to_string()))?
-            .ok_or_else(|| ControlError::new("daemon closed the connection"))
+            .map_err(|e| ControlError::transport(e.to_string()))?
+            .ok_or_else(|| ControlError::transport("daemon closed the connection"))
     }
 }

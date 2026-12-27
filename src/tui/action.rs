@@ -66,9 +66,9 @@ pub fn details(item: &Item, rows: &[(String, String)]) -> String {
 pub async fn preview(paths: Paths, instance: String, item: Item, execute: bool) -> Result<Action> {
     let mut c = client::connect(&paths, &instance).await?;
     let id = item.id;
-    let preview = c.call("queue_approve", json!({"id":id,"dryRun":true})).await?;
+    let preview = c.call("queue_approve", json!({"id":id,"revision":item.revision,"dryRun":true})).await?;
     cli::check_simulation(&item, &preview, false)?;
-    let mut action = Action::new("queue_approve", json!({"id":id}), format!("Approve #{id}"));
+    let mut action = Action::new("queue_approve", json!({"id":id,"revision":item.revision}), format!("Approve #{id}"));
     let rows = match preview.get("details") {
         Some(v) => serde_json::from_value(v.clone())?,
         None => item.details.clone(),

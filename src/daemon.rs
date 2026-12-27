@@ -55,6 +55,12 @@ impl ControlError {
     pub const PENDING: i64 = -32002;
     /// The selection disappeared before the daemon could act on it.
     pub const NOT_QUEUED: i64 = -32003;
+    /// No authoritative response arrived on the local control socket.
+    pub const TRANSPORT: i64 = -32004;
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self { code: Self::TRANSPORT, message: message.into() }
+    }
 
     pub fn not_queued(id: u64) -> Self {
         Self { code: Self::NOT_QUEUED, message: format!("no queued request #{id}") }
@@ -95,6 +101,7 @@ impl From<String> for ControlError {
 #[serde(rename_all = "camelCase")]
 pub struct ApproveParams {
     pub id: u64,
+    pub revision: Option<u64>,
     pub password: Option<String>,
     #[serde(default)]
     pub overrides: FeeOverrides,
@@ -734,9 +741,13 @@ impl Daemon {
 
     pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {
         let (mut item, payload) = if params.dry_run {
-            self.queue.get(params.id).ok_or_else(|| ControlError::not_queued(params.id))?
+            let pair = self.queue.get(params.id).ok_or_else(|| ControlError::not_queued(params.id))?;
+            if params.revision.is_some_and(|r| r != pair.0.revision) {
+                return Err(ControlError::new(format!("request #{} changed; review it again", params.id)));
+            }
+            pair
         } else {
-            self.queue.claim(params.id)?
+            self.queue.claim(params.id, params.revision)?
         };
         let mut result = self.approve_inner(&params, payload).await;
         if params.dry_run

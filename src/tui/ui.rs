@@ -41,9 +41,15 @@ fn accent() -> Style {
     if console::colors_enabled() { style.fg(Color::Cyan) } else { style }
 }
 
-fn panel(frame: &mut Frame, area: Rect, title: &str, body: &str, scroll: u16) {
+fn panel(frame: &mut Frame, area: Rect, title: &str, body: &str, scroll: &mut u16) {
     let block = Block::bordered().title(format!(" {title} ")).title_style(accent());
-    frame.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: false }).scroll((scroll, 0)), area);
+    let inner = block.inner(area);
+    let paragraph = Paragraph::new(body).wrap(Wrap { trim: false });
+    if *scroll != 0 {
+        let last = paragraph.line_count(inner.width).saturating_sub(inner.height as usize);
+        *scroll = (*scroll).min(last.try_into().unwrap_or(u16::MAX));
+    }
+    frame.render_widget(paragraph.block(block).scroll((*scroll, 0)), area);
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
@@ -69,22 +75,26 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
     let row = rows.get(index);
     let hints = match &app.mode {
         Mode::Help => {
-            panel(frame, body, "Keyboard shortcuts", HELP, app.scroll);
+            panel(frame, body, "Keyboard shortcuts", HELP, &mut app.scroll);
             "↑↓ scroll   Esc back"
         }
         Mode::Details => {
-            panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), app.scroll);
+            panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), &mut app.scroll);
             if app.tab == Tab::Connections { "d disconnect   Esc back" } else { "↑↓ scroll   Esc back" }
         }
         Mode::Confirm(action) => {
-            panel(frame, body, &format!("{}?", action.title), &action.details, app.scroll);
+            panel(frame, body, &format!("{}?", action.title), &action.details, &mut app.scroll);
             "y confirm   n / Esc cancel   ↑↓ scroll"
         }
         Mode::Password(action, input) => {
             let area = body.centered(Max(72), Max(7));
             let prompt = format!("\n {}\n Password: {}", action.passwords[0], "•".repeat(input.chars().count()));
-            panel(frame, area, &action.title, &prompt, 0);
+            panel(frame, area, &action.title, &prompt, &mut 0);
             "Enter submit   Esc cancel"
+        }
+        Mode::Interrupted(reason) => {
+            panel(frame, body, "Cancelled", reason, &mut 0);
+            "Esc dismiss"
         }
         Mode::Filter | Mode::Browse => {
             let split = matches!(app.tab, Tab::Queue | Tab::Safe) && body.height >= 14 && row.is_some();
@@ -107,7 +117,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
                     Tab::Safe if !app.safe_error.is_empty() => "Safe queue unavailable · R to retry",
                     Tab::Safe => "No pending proposals · R to refresh",
                 };
-                panel(frame, top, title, message, 0);
+                panel(frame, top, title, message, &mut 0);
             } else {
                 let list = List::new(rows.iter().map(|r| ListItem::new(r.label.replace(['\r', '\n'], " "))))
                     .block(Block::bordered().title(format!(" {title} ")))
@@ -116,7 +126,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
                 frame.render_stateful_widget(list, top, &mut page.list);
             }
             if split && let Some(row) = row {
-                panel(frame, bottom, "Details", &row.details, 0);
+                panel(frame, bottom, "Details", &row.details, &mut 0);
             }
             match app.tab {
                 Tab::Accounts => "Enter select   u unlock   l lock   L lock all   U unlocked",
@@ -127,21 +137,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
             }
         }
     };
-    let query = &app.pages[app.tab as usize].query;
-    let message = if matches!(app.mode, Mode::Filter) {
-        format!("Search: {query}▏")
+    let message = if matches!(app.mode, Mode::Filter) || status.is_empty() {
+        app.shown_since = None;
+        format!("Search: {}▏", app.pages[app.tab as usize].query)
+    } else if let Some(notice) = app.notice(std::time::Instant::now()) {
+        notice.to_owned()
     } else if let Some(busy) = &app.busy {
         busy.clone()
-    } else if let Some((notice, time)) = &app.notice
-        && time.elapsed().as_secs() < 6
-    {
-        notice.clone()
     } else if app.tab == Tab::Safe && app.refreshing {
         "Refreshing proposals…".into()
     } else if app.tab == Tab::Safe && !app.safe_error.is_empty() {
         app.safe_error.clone()
-    } else if !query.is_empty() {
-        format!("Filter: {query} · Esc clear")
+    } else if !app.pages[app.tab as usize].query.is_empty() {
+        format!("Filter: {} · Esc clear", app.pages[app.tab as usize].query)
     } else {
         "↑↓ navigate   Tab switch   / search   ? help   q quit".into()
     };

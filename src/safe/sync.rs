@@ -446,13 +446,13 @@ mod tests {
         let ids = d.queue.ids(Default::default());
         assert_eq!(ids.len(), 2);
         let id = d.queue.safe_queued().into_iter().find(|(_, tx)| tx.hash == hash).unwrap().0;
-        let (before, _) = d.queue.claim(id).unwrap();
+        let (before, _) = d.queue.claim(id, None).unwrap();
         let mut events = d.queue.events.subscribe();
         let signature = signer.sign_hash_sync(&hash).unwrap();
         d.state.lock().unwrap().safe_txs.get_mut(&hash).unwrap().signatures.insert(owner, signature.as_bytes().to_vec().into());
         sync(&d).await;
         assert!(d.queue.get(id).unwrap().0.summary.contains("0/1 signed"));
-        assert!(d.queue.claim(id).is_err());
+        assert!(d.queue.claim(id, None).is_err());
         d.queue.note(id, "first attempt".into());
         d.queue.release(before.clone(), None, None);
 
@@ -491,6 +491,6 @@ mod tests {
         assert_eq!(d.queue.ids(Default::default()), [id]);
         sync(&d).await;
         assert!(d.queue.ids(Default::default()).is_empty());
-        assert_eq!(d.queue.claim(id).unwrap_err().code, ControlError::NOT_QUEUED);
+        assert_eq!(d.queue.claim(id, None).unwrap_err().code, ControlError::NOT_QUEUED);
     }
 }
