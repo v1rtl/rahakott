@@ -17,18 +17,43 @@ pub enum Update {
     Names(BTreeMap<String, String>),
     Queue(QueueEvent),
     Offline(String),
+    Incompatible,
+}
+
+#[derive(Debug)]
+pub struct Incompatible;
+
+impl std::fmt::Display for Incompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Incompatible rahakott daemon. Stop the old daemon and run `rahakott` again.")
+    }
+}
+
+impl std::error::Error for Incompatible {}
+
+pub async fn handshake(c: &mut Client) -> Result<String> {
+    let response = c.call("tui_v1", json!({})).await;
+    match response {
+        Ok(Value::String(id)) if !id.is_empty() => Ok(id),
+        Err(e) if e.code == crate::daemon::ControlError::TRANSPORT => Err(e.into()),
+        _ => Err(Incompatible.into()),
+    }
 }
 
 pub async fn connect(paths: &Paths, instance: &str) -> Result<Client> {
     let mut c = cli::client(paths).await?;
     // Queue IDs start over when a daemon restarts. Check on the same socket as the action.
-    ensure!(c.call("instance", json!({})).await? == instance, "daemon restarted; review the request again");
+    ensure!(handshake(&mut c).await? == instance, "daemon restarted; review the request again");
     Ok(c)
 }
 
 pub async fn watch(paths: Paths, tx: Sender<Update>) {
     while !tx.is_closed() {
         if let Err(e) = session(&paths, &tx).await {
+            if e.downcast_ref::<Incompatible>().is_some() {
+                let _ = tx.send(Update::Incompatible).await;
+                return;
+            }
             let _ = tx.send(Update::Offline(e.to_string())).await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -51,12 +76,11 @@ async fn names(paths: &Paths) -> Result<BTreeMap<String, String>> {
 
 async fn session(paths: &Paths, tx: &Sender<Update>) -> Result<()> {
     let mut wallet = cli::client(paths).await?;
-    let instance = wallet.call("instance", json!({})).await?;
-    let id = instance.as_str().unwrap_or_default();
-    let mut queue = connect(paths, id).await?;
+    let id = handshake(&mut wallet).await?;
+    let mut queue = connect(paths, &id).await?;
     let mut snapshot = wallet.call("wallet_subscribe", json!({})).await?;
     let items = queue.call("queue_subscribe", json!({"resync":true})).await?;
-    tx.send(Update::Connected(id.to_owned(), snapshot.clone(), serde_json::from_value(items)?)).await?;
+    tx.send(Update::Connected(id, snapshot.clone(), serde_json::from_value(items)?)).await?;
     let mut lookup = Box::pin(names(paths));
     let mut loading = true;
     loop {

@@ -60,6 +60,9 @@ pub enum Payload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: u64,
+    /// A preview is only valid for this version of the approval payload.
+    #[serde(default)]
+    pub revision: u64,
     pub kind: Kind,
     pub origin: String,
     pub method: String,
@@ -178,6 +181,7 @@ impl Queue {
         let now = now_secs();
         let item = Item {
             id,
+            revision: 0,
             kind: new.kind,
             origin: new.origin,
             method: new.method,
@@ -232,6 +236,11 @@ impl Queue {
         {
             return;
         }
+        if entry.item.data != new.data || entry.item.details != new.details || entry.item.origin != new.origin
+            || entry.item.summary != new.summary
+        {
+            entry.item.revision += 1;
+        }
         entry.item.origin = new.origin;
         entry.item.summary = new.summary;
         entry.item.details = new.details;
@@ -241,10 +250,13 @@ impl Queue {
     }
 
     /// Claims an item for approval so two approvals can't run at once.
-    pub fn claim(&self, id: u64) -> Result<(Item, Payload), ControlError> {
+    pub fn claim(&self, id: u64, revision: Option<u64>) -> Result<(Item, Payload), ControlError> {
         let mut entries = self.entries.lock().unwrap();
         self.expire(&mut entries, id);
         let entry = entries.get_mut(&id).ok_or_else(|| ControlError::not_queued(id))?;
+        if revision.is_some_and(|r| r != entry.item.revision) {
+            return Err(ControlError::new(format!("request #{id} changed; review it again")));
+        }
         if entry.busy {
             return Err(ControlError::new(format!("request #{id} is already being approved")));
         }
@@ -263,15 +275,20 @@ impl Queue {
                 entries.remove(&id);
                 return;
             }
+            let replaced = payload.is_some();
             if let Some(payload) = payload {
+                entry.item.revision += 1;
                 // Keep any history recorded while the approval held the claim.
                 entry.item.summary = item.summary;
                 entry.item.details = item.details;
                 entry.item.data = item.data;
                 entry.payload = payload;
             }
+            let notify = replaced || note.is_some();
             if let Some(note) = note {
                 entry.item.history.push(note);
+            }
+            if notify {
                 let _ = self.events.send(QueueEvent::Updated { item: entry.item.clone() });
             }
         }
@@ -409,6 +426,19 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_payload_invalidates_the_preview_even_without_a_history_note() {
+        let queue = Queue::new(Duration::from_secs(60));
+        let waiter = queue.push(item(Kind::Extension, "test"), String::new(), None);
+        let mut events = queue.events.subscribe();
+        let (original, payload) = queue.claim(waiter.id, Some(0)).unwrap();
+        queue.release(original, None, Some(payload));
+        let QueueEvent::Updated { item } = events.try_recv().unwrap() else { panic!("missing revision update") };
+        assert_eq!(item.revision, 1);
+        assert!(queue.claim(waiter.id, Some(0)).is_err());
+        assert!(queue.claim(waiter.id, Some(1)).is_ok());
+    }
+
+    #[test]
     fn dropped_caller_removes_item() {
         let queue = Queue::new(Duration::from_secs(60));
         drop(queue.push(item(Kind::Access, "a"), String::new(), None));
@@ -421,7 +451,7 @@ mod tests {
             let queue = Queue::new(Duration::from_millis(20));
             let waiter = queue.push(item(Kind::Access, "a"), String::new(), None);
             let id = waiter.id;
-            let (item, _) = queue.claim(id).unwrap();
+            let (item, _) = queue.claim(id, None).unwrap();
             let mut result = tokio::spawn(waiter.wait());
             assert!(tokio::time::timeout(Duration::from_millis(40), &mut result).await.is_err());
             assert_eq!(queue.list().len(), 1);

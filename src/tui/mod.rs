@@ -12,7 +12,7 @@ use futures::StreamExt;
 use ratatui::widgets::ListState;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
@@ -54,13 +54,19 @@ enum Mode {
     Help,
     Confirm(Action),
     Password(Action, Zeroizing<String>),
+    Interrupted(&'static str),
 }
 
 enum ResultEvent {
-    Disconnect(Result<String>),
-    Preview(Action),
-    Done(String),
-    Safes(Vec<Value>),
+    Independent(Result<String>),
+    Preview(u64, Result<Action>),
+    Submitted(Result<String>),
+    Safes(u64, Vec<Value>),
+}
+
+struct Submission {
+    instance: String,
+    id: u64,
 }
 
 #[derive(Default)]
@@ -77,39 +83,93 @@ struct App {
     safe_results: Vec<Value>,
     safe_error: String,
     refreshing: bool,
+    safe_generation: u64,
+    preview_generation: u64,
+    preparing: bool,
+    submitted: Option<Submission>,
+    uncertain: Option<Submission>,
     busy: Option<String>,
-    notice: Option<(String, Instant)>,
-    jobs: JoinSet<Result<ResultEvent>>,
+    notices: VecDeque<String>,
+    shown_since: Option<Instant>,
+    jobs: JoinSet<ResultEvent>,
 }
 
 impl App {
     fn notify(&mut self, message: impl Into<String>) {
-        self.notice = Some((message.into(), Instant::now()));
+        let message = message.into();
+        if self.notices.back() != Some(&message) {
+            self.notices.push_back(message);
+        }
+    }
+
+    fn notice(&mut self, now: Instant) -> Option<&str> {
+        if self.shown_since.is_some_and(|start| now.duration_since(start) >= Duration::from_secs(6)) {
+            self.notices.pop_front();
+            self.shown_since = None;
+        }
+        let message = self.notices.front()?;
+        self.shown_since.get_or_insert(now);
+        Some(message)
+    }
+
+    fn interrupt(&mut self, reason: &'static str) {
+        self.mode = match self.mode {
+            Mode::Password(..) | Mode::Interrupted(_) => Mode::Interrupted(reason),
+            _ => Mode::Browse,
+        };
+        self.scroll = 0;
+    }
+
+    fn invalidate_safes(&mut self) {
+        self.safe_generation += 1;
+        self.refreshing = false;
+        self.safe_results.clear();
+        self.safe_error.clear();
+    }
+
+    fn reconcile_submission(&mut self) {
+        let Some(instance) = &self.instance else { return };
+        if let Some(Submission { instance: previous, id }) = self.uncertain.take() {
+            let state = if previous != *instance {
+                "daemon restarted"
+            } else if self.items.contains_key(&id) {
+                "still in queue"
+            } else {
+                "no longer queued"
+            };
+            self.notify(format!("#{id} outcome unknown ({state}) · verify before retrying"));
+        }
     }
 
     fn update(&mut self, update: Update) {
         if let Update::Queue(QueueEvent::Updated { item }) = &update
             && let Mode::Confirm(a) | Mode::Password(a, _) = &self.mode
             && a.params["id"].as_u64() == Some(item.id)
-            && self.items.get(&item.id).is_some_and(|old| old.data != item.data || old.details != item.details)
+            && self.items.get(&item.id).is_some_and(|old| old.revision != item.revision)
         {
-            self.mode = Mode::Browse;
+            self.interrupt("Request changed");
             self.notify("Request changed · review it again");
         }
         match update {
+            Update::Incompatible => unreachable!("handled by the event loop"),
             Update::Connected(id, wallet, items) => {
                 self.instance = Some(id);
                 self.wallet = wallet;
                 self.items = items.into_iter().map(|i| (i.id, i)).collect();
-                self.notice = None;
+                self.reconcile_submission();
             }
             Update::Offline(error) => {
-                self.instance = None;
-                self.mode = Mode::Browse;
-                self.jobs = JoinSet::new();
-                self.busy = None;
-                self.refreshing = false;
-                self.safe_results.clear();
+                if self.instance.take().is_none() {
+                    return;
+                }
+                self.interrupt("Daemon disconnected");
+                // Submitted actions have their own socket and may still return a definitive result.
+                self.preview_generation += 1;
+                if self.preparing {
+                    self.busy = None;
+                    self.preparing = false;
+                }
+                self.invalidate_safes();
                 self.names.clear();
                 self.notify(error);
             }
@@ -118,8 +178,7 @@ impl App {
                 let old = self.safes();
                 self.wallet = wallet;
                 if self.safes() != old {
-                    self.safe_results.clear();
-                    self.safe_error.clear();
+                    self.invalidate_safes();
                 }
             }
             Update::Queue(QueueEvent::Added { item } | QueueEvent::Updated { item }) => {
@@ -137,18 +196,20 @@ impl App {
                         }
                     }
                 }
-                self.notify(format!("#{id} {reason}"));
+                if self.submitted.as_ref().is_none_or(|s| s.id != id) {
+                    self.notify(format!("#{id} {reason}"));
+                }
             }
         }
         if self.tab == Tab::Safe && self.safes().is_empty() {
             self.tab = Tab::Queue;
-            self.mode = Mode::Browse;
+            self.interrupt("Safe removed");
         }
         if let Mode::Confirm(a) | Mode::Password(a, _) = &self.mode
             && let Some(id) = a.params["id"].as_u64()
             && !self.items.contains_key(&id)
         {
-            self.mode = Mode::Browse;
+            self.interrupt("Request is no longer queued");
         }
     }
 
@@ -158,46 +219,77 @@ impl App {
             return;
         }
         self.refreshing = true;
+        let generation = self.safe_generation;
         let future = client::refresh(paths.clone(), instance, self.safes());
         self.jobs.spawn(async move {
             let results = future.await.unwrap_or_else(|e| vec![json!({"errors":[e.to_string()]})]);
-            Ok(ResultEvent::Safes(results))
+            ResultEvent::Safes(generation, results)
         });
     }
 
-    fn finish(&mut self, result: Result<ResultEvent>) {
-        if let Ok(ResultEvent::Disconnect(outcome)) = result {
-            self.notify(outcome.unwrap_or_else(|e| e.to_string()));
-            return;
-        }
-        if let Ok(ResultEvent::Safes(results)) = result {
-            self.refreshing = false;
-            let mut errors = vec![];
-            for result in &results {
-                for e in result["errors"].as_array().into_iter().flatten() {
-                    errors.push(e.as_str().unwrap_or_default().to_owned());
+    fn finish(&mut self, result: ResultEvent) {
+        match result {
+            ResultEvent::Independent(outcome) => {
+                self.notify(outcome.unwrap_or_else(|e| e.to_string()));
+            }
+            ResultEvent::Safes(generation, results) => {
+                if generation != self.safe_generation {
+                    return;
                 }
-                for chain in result["chains"].as_array().into_iter().flatten() {
-                    if chain["queueUnavailable"] == true {
-                        errors.push(format!("{}: service unavailable", chain["chain"]));
+                self.refreshing = false;
+                let mut errors = vec![];
+                for result in &results {
+                    for e in result["errors"].as_array().into_iter().flatten() {
+                        errors.push(e.as_str().unwrap_or_default().to_owned());
+                    }
+                    for chain in result["chains"].as_array().into_iter().flatten() {
+                        if chain["queueUnavailable"] == true {
+                            errors.push(format!("{}: service unavailable", chain["chain"]));
+                        }
                     }
                 }
+                self.safe_error = errors.join("; ");
+                self.safe_results = results;
             }
-            self.safe_error = errors.join("; ");
-            self.safe_results = results;
-            return;
-        }
-        self.busy = None;
-        match result {
-            Ok(ResultEvent::Preview(action)) => {
-                if action.params["id"].as_u64().is_some_and(|id| self.items.contains_key(&id)) {
+            ResultEvent::Preview(generation, outcome) => {
+                if generation != self.preview_generation {
+                    return;
+                }
+                self.preparing = false;
+                self.busy = None;
+                let action = match outcome {
+                    Ok(action) => action,
+                    Err(e) => return self.notify(e.to_string()),
+                };
+                let current = action.params["id"].as_u64().and_then(|id| self.items.get(&id));
+                if !current.is_some_and(|i| action.params["revision"] == i.revision) {
+                    self.notify("Request changed · review it again");
+                } else if matches!(self.mode, Mode::Browse) {
                     self.mode = Mode::Confirm(action);
                     self.scroll = 0;
+                } else {
+                    self.notify("Preview cancelled · review the request again");
                 }
             }
-            Ok(ResultEvent::Done(message)) => self.notify(message),
-            Err(error) => self.notify(error.to_string()),
-            _ => unreachable!(),
+            ResultEvent::Submitted(outcome) => {
+                self.busy = None;
+                let submitted = self.submitted.take();
+                match outcome {
+                    Ok(message) => self.notify(message),
+                    Err(e)
+                        if submitted.is_some()
+                            && e.downcast_ref::<crate::daemon::ControlError>()
+                                .is_some_and(|error| error.code == crate::daemon::ControlError::TRANSPORT) =>
+                    {
+                        self.uncertain = submitted;
+                        if self.instance.is_none() {
+                            self.notify("Approval outcome unknown · waiting to reconnect");
+                        }
+                        self.reconcile_submission();
+                    }
+                    Err(e) => self.notify(e.to_string()),
+                }
+            }
         }
     }
 
@@ -207,10 +299,16 @@ impl App {
             self.mode = Mode::Password(action, Zeroizing::default());
             return;
         }
+        if matches!(action.method, "lock" | "disconnect_account") {
+            let future = action.submit(paths.clone(), instance);
+            self.jobs.spawn(async move { ResultEvent::Independent(future.await) });
+            return;
+        }
+        self.submitted = action.params["id"].as_u64().map(|id| Submission { instance: instance.clone(), id });
         self.busy =
             Some(if action.ledger { "Confirm on your Ledger…".into() } else { format!("{}…", action.title) });
         let future = action.submit(paths.clone(), instance);
-        self.jobs.spawn(async move { future.await.map(ResultEvent::Done) });
+        self.jobs.spawn(async move { ResultEvent::Submitted(future.await) });
     }
 
     fn select(&mut self, rows: &[Row], index: usize) {
@@ -222,10 +320,13 @@ impl App {
 
     fn reconcile(&mut self, rows: &[Row]) -> usize {
         let page = &self.pages[self.tab as usize];
-        let index = rows
-            .iter()
-            .position(|row| Some(&row.key) == page.key.as_ref())
-            .unwrap_or_else(|| page.list.selected().unwrap_or_default().min(rows.len().saturating_sub(1)));
+        let matched = rows.iter().position(|row| Some(&row.key) == page.key.as_ref());
+        let index =
+            matched.unwrap_or_else(|| page.list.selected().unwrap_or_default().min(rows.len().saturating_sub(1)));
+        if matched.is_none() && matches!(self.mode, Mode::Details) {
+            self.mode = Mode::Interrupted("The selected entry is no longer available");
+            self.scroll = 0;
+        }
         self.select(rows, index);
         index
     }
@@ -241,10 +342,10 @@ impl App {
             return false;
         }
         if key == Char('d') && self.tab == Tab::Connections && matches!(self.mode, Mode::Browse | Mode::Details) {
-            let Some(instance) = self.instance.clone() else {
+            if self.instance.is_none() {
                 self.notify("Disconnected from daemon · waiting to reconnect");
                 return false;
-            };
+            }
             if let Some(Row { target: Target::Connection(c), .. }) = rows.get(index) {
                 self.mode = Mode::Browse;
                 let action = Action::new(
@@ -252,16 +353,14 @@ impl App {
                     json!({"account":c["account"],"origin":c["origin"]}),
                     format!("Disconnect {}", crate::rpc::origin_label(c["origin"].as_str().unwrap_or_default())),
                 );
-                // Revocation must remain available while another request waits for a signer.
-                self.notify(format!("{}…", action.title));
-                let future = action.submit(paths.clone(), instance);
-                self.jobs.spawn(async move { Ok(ResultEvent::Disconnect(future.await)) });
+                self.submit(paths, action);
             } else {
                 self.notify("No connection selected");
             }
             return false;
         }
         match &mut self.mode {
+            Mode::Interrupted(_) => return false,
             Mode::Filter => {
                 let query = &mut self.pages[self.tab as usize].query;
                 match key {
@@ -324,7 +423,7 @@ impl App {
                 };
                 if next < count {
                     self.tab = TABS[next];
-                    if self.tab == Tab::Safe && self.safe_results.is_empty() {
+                    if self.tab == Tab::Safe {
                         self.refresh(paths);
                     }
                 }
@@ -336,10 +435,11 @@ impl App {
             Char('G') | End => self.select(rows, rows.len()),
             PageDown => self.select(rows, index + 10),
             PageUp => self.select(rows, index.saturating_sub(10)),
-            _ if self.instance.is_none() || self.busy.is_some() => {}
+            _ if self.instance.is_none() => {}
             Char('L') if self.tab == Tab::Accounts => {
                 self.mode = Mode::Confirm(Action::new("lock", json!({}), "Lock all signers".into()));
             }
+            _ if self.busy.is_some() && !(self.tab == Tab::Accounts && key == Char('l')) => {}
             _ => {
                 if let Some(row) = rows.get(index) {
                     self.act(paths, key, row);
@@ -384,9 +484,11 @@ impl App {
                     return;
                 }
                 self.busy = Some(format!("Preparing #{id}…"));
+                self.preparing = true;
+                let generation = self.preview_generation;
                 let future =
                     action::preview(paths.clone(), self.instance.clone().unwrap(), item.clone(), key == Char('e'));
-                self.jobs.spawn(async move { future.await.map(ResultEvent::Preview) });
+                self.jobs.spawn(async move { ResultEvent::Preview(generation, future.await) });
             }
             (_, Enter) => self.mode = Mode::Details,
             _ => {}
@@ -400,6 +502,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         "the TUI requires a terminal; use `rahakott daemon` for headless operation"
     );
     background::ensure(&paths).await?;
+    client::handshake(&mut crate::cli::client(&paths).await?).await?;
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, paths).await;
     ratatui::restore();
@@ -419,7 +522,15 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, paths: Paths) -> Re
         tokio::select! {
             _ = tick.tick() => {}
             _ = tokio::signal::ctrl_c() => break,
-            Some(update) = rx.recv() => app.update(update),
+            Some(update) = rx.recv() => {
+                if matches!(update, Update::Incompatible) { return Err(client::Incompatible.into()); }
+                let generation = app.safe_generation;
+                let connected = matches!(update, Update::Connected(..));
+                app.update(update);
+                if app.tab == Tab::Safe && (connected || generation != app.safe_generation) {
+                    app.refresh(&paths);
+                }
+            }
             Some(result) = app.jobs.join_next() => app.finish(result?),
             event = events.next() => {
                 let Some(event) = event else {break};
