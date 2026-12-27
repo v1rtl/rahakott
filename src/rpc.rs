@@ -414,7 +414,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         Payload::Sign { address, message: message.clone() }
     };
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
-    let waiter = d.push(NewItem {
+    let waiter = d.push_dapp(NewItem {
         kind: Kind::Sign,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -425,7 +425,7 @@ async fn sign_message(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> 
         data: json!({ "message": message, "text": text }),
         payload,
         dedupe: None,
-    }).await;
+    }).await?;
     waiter.wait().await
 }
 
@@ -504,7 +504,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
     };
     d.ens.annotate(d, ctx.chain_id, &mut details).await;
 
-    let waiter = d.push(NewItem {
+    let waiter = d.push_dapp(NewItem {
         kind: Kind::TypedData,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -522,7 +522,7 @@ async fn sign_typed_data(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) 
         data,
         payload,
         dedupe: None,
-    }).await;
+    }).await?;
     waiter.wait().await
 }
 
@@ -548,7 +548,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
     let mut details = prepared.details();
     d.ens.annotate(d, chain_id, &mut details).await;
 
-    let waiter = d.push(NewItem {
+    let waiter = d.push_dapp(NewItem {
         kind: Kind::Transaction,
         origin: ctx.origin.clone(),
         method: method.into(),
@@ -559,7 +559,7 @@ async fn transaction(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &[Value]) -> R
         data: prepared.data(),
         payload: Payload::Transaction(Box::new(prepared)),
         dedupe: None,
-    }).await;
+    }).await?;
     waiter.wait().await
 }
 
@@ -586,7 +586,7 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
     let upgrade = matches!(prepared.mode, batch::Mode::Atomic { upgrade: true, .. });
     let mut details = prepared.details();
     d.ens.annotate(d, prepared.chain_id, &mut details).await;
-    let waiter = d.push(NewItem {
+    let waiter = d.push_dapp(NewItem {
         kind: Kind::Calls,
         origin: ctx.origin.clone(),
         method: "wallet_sendCalls".into(),
@@ -597,7 +597,7 @@ async fn send_calls(d: &Arc<Daemon>, ctx: &Ctx, param: Option<&Value>) -> Result
         data: prepared.data(),
         payload: Payload::Calls(Box::new(prepared)),
         dedupe: None,
-    }).await;
+    }).await?;
     match waiter.wait().await {
         Err(e) if upgrade && e.code == 4001 => Err(RpcError::new(5750, "the account upgrade needed for an atomic batch was rejected")),
         other => other,

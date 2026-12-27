@@ -75,7 +75,13 @@ pub async fn preview(paths: Paths, instance: String, item: Item, execute: bool) 
     let mut c = client::connect(&paths, &instance).await?;
     let id = item.id;
     let preview = c.call("queue_approve", json!({"id":id,"revision":item.revision,"dryRun":true})).await?;
-    prepare(&item, &preview, execute)
+    let action = prepare(&item, &preview, execute)?;
+    if execute {
+        let mut params = action.params.clone();
+        params["dryRun"] = json!(true);
+        c.call("queue_approve", params).await?;
+    }
+    Ok(action)
 }
 
 pub(super) fn prepare(item: &Item, preview: &Value, execute: bool) -> Result<Action> {
@@ -134,6 +140,15 @@ pub(super) fn prepare(item: &Item, preview: &Value, execute: bool) -> Result<Act
             ensure!(safe["enough"] == true, "More owner signatures needed before execution");
             action.details.push_str(&format!("Execute via {executor}\n"));
             action.params["execute"] = executor;
+        } else if safe["message"] == true && signers.is_empty() && safe["enough"] == true {
+            action.title = format!("Return signed message #{id}");
+        } else if safe["message"] == true && safe["service"] == true
+            && safe["unshared"].as_array().is_some_and(|owners| !owners.is_empty())
+        {
+            if signers.is_empty() {
+                action.title = format!("Retry publication #{id}");
+            }
+            action.details.push_str(&format!("Publish retained Safe message signatures: {}\n", safe["unshared"]));
         } else {
             ensure!(!signers.is_empty(), "No local signer needed or available");
         }

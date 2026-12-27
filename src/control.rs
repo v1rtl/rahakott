@@ -79,19 +79,17 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             }
         };
         if req.method == "wallet_subscribe" {
-            let mut events = d.events.subscribe();
-            let mut previous = Value::Null;
+            let mut snapshots = subscribe_wallet(&d);
+            let mut initial = true;
             loop {
-                let snapshot = wallet_snapshot(&d);
-                if snapshot != previous {
-                    let line = if previous.is_null() { json!({"result": &snapshot}) } else { snapshot.clone() };
-                    write.write_all(format!("{line}\n").as_bytes()).await?;
-                    previous = snapshot;
-                }
+                let line = {
+                    let snapshot = &*snapshots.borrow_and_update();
+                    if initial { format!("{{\"result\":{snapshot}}}\n") } else { format!("{snapshot}\n") }
+                };
+                write.write_all(line.as_bytes()).await?;
+                initial = false;
                 tokio::select! {
-                    _ = events.recv() => {}
-                    // Keystore files can change without a wallet event.
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    result = snapshots.changed() => result?,
                     _ = lines.next_line() => return Ok(()),
                 }
             }
@@ -130,6 +128,43 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
     }
     Ok(())
+}
+
+fn subscribe_wallet(d: &Arc<Daemon>) -> tokio::sync::watch::Receiver<Value> {
+    let mut current = d.wallet_snapshots.lock().unwrap();
+    if let Some(tx) = current.as_ref() {
+        let rx = tx.subscribe();
+        if tx.receiver_count() > 1 {
+            return rx;
+        }
+    }
+    let mut events = d.events.subscribe();
+    let (tx, rx) = tokio::sync::watch::channel(wallet_snapshot(d));
+    *current = Some(tx.clone());
+    let d = d.clone();
+    tokio::spawn(async move {
+        let mut poll = tokio::time::interval(std::time::Duration::from_secs(2));
+        poll.tick().await;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                event = events.recv() => {
+                    if matches!(event, Ok(crate::daemon::WalletEvent::AssetsChanged { .. })) {
+                        continue;
+                    }
+                }
+                // Keystore files can change without a wallet event.
+                _ = poll.tick() => {}
+            }
+            let next = wallet_snapshot(&d);
+            tx.send_if_modified(|previous| {
+                if *previous == next { return false; }
+                *previous = next;
+                true
+            });
+        }
+    });
+    rx
 }
 
 fn wallet_snapshot(d: &Daemon) -> Value {
@@ -226,7 +261,7 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
 
     let p = &req.params;
     match req.method.as_str() {
-        "tui_v1" => {
+        "tui_v2" => {
             static ID: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
             Ok(json!(ID.to_string()))
         }

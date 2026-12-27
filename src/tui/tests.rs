@@ -15,7 +15,7 @@ async fn incompatible_daemon_stops_reconnecting() {
     let (socket, _) = listener.accept().await.unwrap();
     let (read, mut write) = socket.into_split();
     let line = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["method"], "tui_v1");
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["method"], "tui_v2");
     write.write_all(b"{\"error\":{\"code\":-32000,\"message\":\"unknown method\"}}\n").await.unwrap();
     assert!(matches!(rx.recv().await, Some(Update::Incompatible)));
     task.await.unwrap();
@@ -41,6 +41,7 @@ async fn startup_reuses_a_live_socket_and_serializes_daemons_per_home() {
 fn request(id: u64, kind: Kind) -> Item {
     Item {
         id,
+        requires_grant: false,
         revision: 0,
         kind,
         origin: "app.example".into(),
@@ -217,6 +218,15 @@ async fn later_lock_invalidates_unlock_during_decryption() {
 }
 
 #[tokio::test]
+async fn quit_reports_failed_changes_and_drains_other_pending_changes() {
+    let mut app = App::default();
+    app.pending_changes.spawn(async { anyhow::bail!("daemon unavailable") });
+    app.pending_changes.spawn(async { Ok("locked".into()) });
+    assert!(app.drain_changes().await.unwrap_err().to_string().contains("daemon unavailable"));
+    assert!(app.pending_changes.is_empty());
+}
+
+#[tokio::test]
 async fn locks_do_not_replace_an_in_progress_approval() {
     let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(uuid::Uuid::new_v4().to_string());
     let paths = Paths::new(Some(home.clone())).unwrap();
@@ -253,8 +263,8 @@ async fn locks_do_not_replace_an_in_progress_approval() {
                 if key == 'L' {
                     app.key(&d.paths,KeyCode::Char('y'),&rows,0);
                 }
-                let result = app.jobs.join_next().await.unwrap().unwrap();
-                app.finish(result);
+                assert!(app.key(&d.paths, KeyCode::Char('q'), &rows, 0));
+                app.drain_changes().await.unwrap();
                 let mut ring = d.keyring.lock().unwrap();
                 assert!(ring.signer(address).is_none());
                 assert!(ring.finish_unlock(&unit,started,vec![signer.clone()]).is_err());
@@ -279,6 +289,36 @@ fn navigation_invalidates_a_pending_preview() {
         assert!(app.busy.is_none());
         assert!(matches!(app.mode, Mode::Browse));
     }
+}
+
+#[test]
+fn mismatched_service_row_overrides_a_stale_actionable_item() {
+    let mut app = App::default();
+    app.items.insert(2, request(2, Kind::SafeQueued));
+    app.safe_results.push(json!({"chains":[{"txs":[{
+        "safeTxHash":"hash-2","hashMismatch":true,"status":"hash mismatch — don't sign"
+    }]}]}));
+    let rows = app.safe_rows();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].target, Target::ReadOnly));
+    assert!(rows[0].details.contains("don't sign"));
+    app.update(Update::Queue(QueueEvent::Removed { id: 2, reason: "hash mismatch".into() }));
+    assert!(matches!(app.safe_rows()[0].target, Target::ReadOnly));
+}
+
+#[test]
+fn safe_message_retry_publishes_without_requesting_another_signature() {
+    let item = request(1, Kind::Sign);
+    let mut preview = json!({"safe":{
+        "message":true,"service":true,"signers":[],"unshared":[Address::ZERO]
+    }});
+    let retry = action::prepare(&item, &preview, false).unwrap();
+    assert!(retry.title.contains("Retry publication"));
+    assert!(retry.passwords.is_empty());
+    assert_eq!(retry.params["signers"], json!([]));
+    assert!(action::prepare(&item, &preview, true).is_err());
+    preview["safe"]["unshared"] = json!([]);
+    assert!(action::prepare(&item, &preview, false).is_err());
 }
 
 #[test]
@@ -409,7 +449,22 @@ async fn disconnect_only_revokes_the_specified_grant_and_updates_subscribers() {
     }
     let mut watcher = Client::for_test(d.clone());
     let state = watcher.call("wallet_subscribe", json!({})).await.unwrap();
+    let mut second_watcher = Client::for_test(d.clone());
+    assert_eq!(second_watcher.call("wallet_subscribe", json!({})).await.unwrap(), state);
+    assert_eq!(d.wallet_snapshots.lock().unwrap().as_ref().unwrap().receiver_count(), 2);
     assert_eq!(state["connections"].as_array().unwrap().len(), 2);
+    let sign = |address| crate::queue::NewItem {
+        kind: Kind::Sign, origin: "app.example".into(), method: "personal_sign".into(),
+        account: Some(address), chain_id: 1, summary: String::new(), details: vec![], data: Value::Null,
+        payload: crate::queue::Payload::Sign { address, message: Default::default() }, dedupe: None,
+    };
+    let revoked = d.push_dapp(sign(first)).await.unwrap();
+    let other = d.push_dapp(sign(second)).await.unwrap();
+    let local = d.push(sign(first)).await;
+    let stale = d.queue.push_scoped(sign(Address::ZERO), "ethereum".into(), None, true);
+    let approval = serde_json::from_value(json!({"id":stale.id})).unwrap();
+    assert!(d.approve(approval).await.unwrap_err().message.contains("disconnected"));
+    assert_eq!(stale.wait().await.unwrap_err().code, 4100);
     let instance = client::handshake(&mut Client::for_test(d.clone())).await.unwrap();
     let mut app = App::default();
     app.update(Update::Connected(instance, state, vec![]));
@@ -427,11 +482,14 @@ async fn disconnect_only_revokes_the_specified_grant_and_updates_subscribers() {
                 }
                 app.key(&d.paths, KeyCode::Char('d'), &rows, index);
                 assert!(matches!(app.mode, Mode::Browse));
-                let result = app.jobs.join_next().await.unwrap().unwrap();
-                app.finish(result);
+                app.drain_changes().await.unwrap();
                 let line = tokio::time::timeout(Duration::from_secs(3), watcher.next_line()).await.unwrap().unwrap();
+                assert_eq!(second_watcher.next_line().await.unwrap(), line);
                 app.update(Update::Wallet(serde_json::from_str(&line).unwrap()));
                 if details {
+                    assert!(d.queue.get(revoked.id).is_none());
+                    assert!(d.queue.get(other.id).is_some());
+                    assert!(d.push_dapp(sign(first)).await.is_err());
                     assert_eq!(app.rows().len(), 1);
                     assert_eq!(app.wallet["connections"][0]["account"], json!(second));
                 }
@@ -439,6 +497,9 @@ async fn disconnect_only_revokes_the_specified_grant_and_updates_subscribers() {
         } => {}
     }
     assert!(app.rows().is_empty());
+    assert_eq!(revoked.wait().await.unwrap_err().code, 4100);
+    assert_eq!(other.wait().await.unwrap_err().code, 4100);
+    assert!(d.queue.get(local.id).is_some());
     assert_eq!(d.selected(), Some(second));
     std::fs::remove_dir_all(home).unwrap();
 }

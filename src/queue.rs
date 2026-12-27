@@ -60,6 +60,9 @@ pub enum Payload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: u64,
+    /// Set only by the protected RPC path. A local Safe request can have the same origin label.
+    #[serde(skip)]
+    pub requires_grant: bool,
     /// A preview is only valid for this version of the approval payload.
     #[serde(default)]
     pub revision: u64,
@@ -171,6 +174,10 @@ impl Queue {
 
     /// Adds an item, or joins a pending one with the same dedupe key.
     pub fn push(self: &Arc<Self>, new: NewItem, chain: String, account_name: Option<String>) -> Waiter {
+        self.push_scoped(new, chain, account_name, false)
+    }
+
+    pub fn push_scoped(self: &Arc<Self>, new: NewItem, chain: String, account_name: Option<String>, requires_grant: bool) -> Waiter {
         self.prune_expired();
         if let Some(key) = &new.dedupe
             && let Some(waiter) = self.find_dedupe(key)
@@ -181,6 +188,7 @@ impl Queue {
         let now = now_secs();
         let item = Item {
             id,
+            requires_grant,
             revision: 0,
             kind: new.kind,
             origin: new.origin,
@@ -213,6 +221,26 @@ impl Queue {
     pub fn list(&self) -> Vec<Item> {
         self.prune_expired();
         self.entries.lock().unwrap().values().map(|e| e.item.clone()).collect()
+    }
+
+    pub fn revoke(&self, account: Address, origin: &str) {
+        self.invalidate(
+            |item| item.requires_grant && item.account == Some(account) && item.origin == origin,
+            RpcError::unauthorized("Account disconnected"),
+            "disconnected",
+        );
+    }
+
+    /// Unlike an ordinary rejection, invalidation must also prevent retries after a busy claim fails.
+    pub fn invalidate(&self, matches: impl Fn(&Item) -> bool, error: RpcError, reason: &str) {
+        self.entries.lock().unwrap().retain(|&id, entry| {
+            if !matches(&entry.item) {
+                return true;
+            }
+            let _ = entry.outcome.send(Some(Err(error.clone())));
+            let _ = self.events.send(QueueEvent::Removed { id, reason: reason.into() });
+            false
+        });
     }
 
     pub fn get(&self, id: u64) -> Option<(Item, Payload)> {
