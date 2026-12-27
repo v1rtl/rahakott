@@ -22,6 +22,7 @@ mod signer;
 mod state;
 mod subscriptions;
 mod tokenlist;
+mod tui;
 mod tx;
 mod verified;
 
@@ -33,8 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, Paths};
 
-/// A headless Ethereum wallet daemon: a Frame-compatible JSON-RPC server on 127.0.0.1:1248 that
-/// queues every signing request for approval from the CLI.
+/// Ethereum wallet. Run without a command to open the TUI and start the daemon if needed.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -48,7 +48,7 @@ struct Cli {
     #[arg(short = 'P', long, global = true)]
     no_pager: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -171,14 +171,18 @@ async fn main() -> Result<()> {
         Color::Never => console::set_colors_enabled(false),
     }
     let paths = Paths::new(cli.home)?;
-    let default_level = if matches!(cli.command, Command::Daemon) { "rahakott=info" } else { "warn" };
+    let Some(command) = cli.command else {
+        return tui::run(paths).await;
+    };
+    let default_level = if matches!(command, Command::Daemon) { "rahakott=info" } else { "warn" };
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)))
         .with_writer(std::io::stderr)
         .init();
 
-    match cli.command {
+    match command {
         Command::Daemon => {
+            let _lock = tui::background::lock(&paths)?;
             // macOS starts processes with 256 open files; screening opens a connection per read
             // on every chain.
             if let Err(err) = rlimit::increase_nofile_limit(u64::MAX) {

@@ -1,0 +1,150 @@
+use super::{App, Mode, Row, Tab, rows::Target};
+use crate::queue::Kind;
+use ratatui::{
+    Frame,
+    layout::{Constraint::*, Layout, Rect},
+    style::{Color, Modifier, Style},
+    widgets::{Block, List, ListItem, Paragraph, Tabs, Wrap},
+};
+
+const HELP: &str = "\
+Tab / Shift-Tab    Next / previous tab
+1–4                Jump to tab
+j/k or ↓/↑         Navigate or scroll details
+g/G                First / last row
+PgUp / PgDn        Scroll a page
+/                  Search · Enter keeps the filter · Esc clears it
+Enter              Select account or inspect row
+Esc                Back / cancel
+q or Ctrl-C        Quit · daemon stays running
+
+Accounts
+u   Unlock signer and select address
+l   Lock the entire signer (including sibling addresses)
+L   Lock all signers
+U   Show unlocked only
+
+Connections
+d   Revoke this origin's access to this account
+
+Queue
+a   Review approval · y confirms
+r   Reject request
+
+Safe transactions
+s   Sign with suggested owners
+e   Sign if needed and execute using a funded account or relay
+R   Refresh Safe Queue from the service";
+
+fn accent() -> Style {
+    let style = Style::default().add_modifier(Modifier::BOLD);
+    if console::colors_enabled() { style.fg(Color::Cyan) } else { style }
+}
+
+fn panel(frame: &mut Frame, area: Rect, title: &str, body: &str, scroll: u16) {
+    let block = Block::bordered().title(format!(" {title} ")).title_style(accent());
+    frame.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: false }).scroll((scroll, 0)), area);
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
+    let [header, tabs, body, status, footer] =
+        Layout::vertical([Length(1), Length(1), Min(1), Length(1), Length(1)]).areas(frame.area());
+    let selected = app
+        .accounts()
+        .find(|a| a["selected"] == true)
+        .and_then(|a| a["address"].as_str())
+        .unwrap_or("no account selected");
+    let state = if app.instance.is_some() { "● connected" } else { "○ reconnecting" };
+    frame.render_widget(Paragraph::new(format!(" rahakott   {state}   {selected}")).style(accent()), header);
+    let connections = app.wallet["connections"].as_array().map_or(0, Vec::len);
+    let queue = app.items.values().filter(|i| i.kind != Kind::SafeQueued).count();
+    let mut titles = vec!["Accounts".to_owned(), format!("Connections {connections}"), format!("Queue {queue}")];
+    if !app.safes().is_empty() {
+        titles.push(format!("Safe Queue {}", app.safe_rows().len()));
+    }
+    frame.render_widget(
+        Tabs::new(titles).select(app.tab as usize).highlight_style(accent().add_modifier(Modifier::REVERSED)),
+        tabs,
+    );
+    let row = rows.get(index);
+    let hints = match &app.mode {
+        Mode::Help => {
+            panel(frame, body, "Keyboard shortcuts", HELP, app.scroll);
+            "↑↓ scroll   Esc back"
+        }
+        Mode::Details => {
+            panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), app.scroll);
+            "↑↓ scroll   Esc back"
+        }
+        Mode::Confirm(action) => {
+            panel(frame, body, &format!("{}?", action.title), &action.details, app.scroll);
+            "y confirm   n / Esc cancel   ↑↓ scroll"
+        }
+        Mode::Password(action, input) => {
+            let area = body.centered(Max(72), Max(7));
+            let prompt = format!("\n {}\n Password: {}", action.passwords[0], "•".repeat(input.chars().count()));
+            panel(frame, area, &action.title, &prompt, 0);
+            "Enter submit   Esc cancel"
+        }
+        Mode::Filter | Mode::Browse => {
+            let split = matches!(app.tab, Tab::Queue | Tab::Safe) && body.height >= 14 && row.is_some();
+            let [top, bottom] = Layout::vertical([Percentage(if split { 45 } else { 100 }), Min(0)]).areas(body);
+            let page = &mut app.pages[app.tab as usize];
+            let title = match app.tab {
+                Tab::Accounts if app.unlocked => "Unlocked accounts",
+                Tab::Accounts => "Address · status · signer · source · ENS",
+                Tab::Connections => "Origin · chain · account",
+                Tab::Queue => "Request · origin · chain · method",
+                Tab::Safe => "Safe · chain · nonce · signatures",
+            };
+            if rows.is_empty() {
+                let message = match app.tab {
+                    _ if !page.query.is_empty() => "No matches",
+                    Tab::Accounts => "No accounts to show",
+                    Tab::Connections => "No connected dapps",
+                    Tab::Queue => "No pending requests",
+                    Tab::Safe if app.refreshing => "Loading proposals…",
+                    Tab::Safe if !app.safe_error.is_empty() => "Safe queue unavailable · R to retry",
+                    Tab::Safe => "No pending proposals · R to refresh",
+                };
+                panel(frame, top, title, message, 0);
+            } else {
+                let list = List::new(rows.iter().map(|r| ListItem::new(r.label.replace(['\r', '\n'], " "))))
+                    .block(Block::bordered().title(format!(" {title} ")))
+                    .highlight_symbol("› ")
+                    .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+                frame.render_stateful_widget(list, top, &mut page.list);
+            }
+            if split && let Some(row) = row {
+                panel(frame, bottom, "Details", &row.details, 0);
+            }
+            match app.tab {
+                Tab::Accounts => "Enter select   u unlock   l lock   L lock all   U unlocked",
+                Tab::Connections => "Enter details   d disconnect",
+                Tab::Safe if matches!(row.map(|r| &r.target), Some(Target::ReadOnly)) => "Enter details   R refresh",
+                Tab::Safe => "Enter details   s sign   e execute   R refresh",
+                Tab::Queue => "Enter details   a approve   r reject   e execute Safe",
+            }
+        }
+    };
+    let query = &app.pages[app.tab as usize].query;
+    let message = if matches!(app.mode, Mode::Filter) {
+        format!("Search: {query}▏")
+    } else if let Some(busy) = &app.busy {
+        busy.clone()
+    } else if let Some((notice, time)) = &app.notice
+        && time.elapsed().as_secs() < 6
+    {
+        notice.clone()
+    } else if app.tab == Tab::Safe && app.refreshing {
+        "Refreshing proposals…".into()
+    } else if app.tab == Tab::Safe && !app.safe_error.is_empty() {
+        app.safe_error.clone()
+    } else if !query.is_empty() {
+        format!("Filter: {query} · Esc clear")
+    } else {
+        "↑↓ navigate   Tab switch   / search   ? help   q quit".into()
+    };
+    frame.render_widget(Paragraph::new(message), status);
+    frame.render_widget(Paragraph::new(hints).style(accent()), footer);
+}

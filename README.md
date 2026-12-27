@@ -26,7 +26,24 @@ The installer checks the release archive's SHA-256 and installs `rahakott` in `~
 
 ## Use
 
-Run `rahakott daemon` in one terminal. It serves HTTP and WebSocket JSON-RPC on `127.0.0.1:1248`.
+Run `rahakott` to open the terminal wallet. It connects to the daemon or starts one in the
+background, logging to `daemon.log` under `$RAHAKOTT_HOME` (default `~/.config/rahakott`).
+`q` or Ctrl-C closes the interface. The daemon and unlocked signers stay active.
+
+Use Tab / Shift-Tab or number keys to switch tabs, `j` / `k` to move, `/` to search and `?` for help.
+
+| Tab | Actions |
+| --- | --- |
+| 1 · Accounts | Enter selects, `u` unlocks and selects, `l` locks the signer, `L` locks all, `U` filters to unlocked accounts. |
+| 2 · Connections | `d` disconnects the highlighted origin and account, even if another account is selected. |
+| 3 · Queue | Enter opens details, `a` previews approval, `r` rejects. Confirm with `y` or cancel with Esc. |
+| 4 · Safe Queue | Appears when a Safe is loaded. `R` refreshes proposals, `s` signs, `e` reviews signing and execution. |
+
+Incoming dapp requests, including those from Safes, appear in Queue. Safe Queue lists synced
+proposals. Opening it fetches proposals even without `SAFE_API_KEY`. Proposals without a local
+queue entry are read-only.
+
+For headless use, run `rahakott daemon` in the foreground. It serves HTTP and WebSocket JSON-RPC on `127.0.0.1:1248`.
 
 In another terminal, unlock a keystore by name or address:
 

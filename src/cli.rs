@@ -178,30 +178,36 @@ pub async fn accounts(paths: &Paths, all: bool, unlocked: bool, as_json: bool, p
     let mut hidden: std::collections::BTreeMap<&str, usize> = Default::default();
     for a in &accounts {
         let unit = a["unit"].as_str().unwrap_or_default();
-        let source = a["source"].as_str().unwrap_or_default();
         if !all && a["index"].as_u64().is_some_and(|i| i >= SEED_ADDRESSES) && !a["selected"].as_bool().unwrap_or(false) {
             *hidden.entry(unit).or_default() += 1;
             continue;
         }
-        let address = match a["address"].as_str().and_then(|s| s.parse::<alloy::primitives::Address>().ok()) {
-            Some(address) => address.to_checksum(None),
-            None => "(address unknown until first unlock)".into(),
-        };
-        let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
-        let status = match () {
-            _ if source == "safe" => a["threshold"].as_str().unwrap_or("safe"),
-            _ if source == "ledger" => "device",
-            _ if a["unlocked"].as_bool().unwrap_or(false) => "unlocked",
-            _ => "locked",
-        };
-        let index = a["index"].as_u64().map(|i| format!(" #{i}")).unwrap_or_default();
-        let ens = a["ens"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
-        out.push_str(&format!("{marker} {address:<42}  {status:<8}  {unit}{index}  ({source}){ens}\n"));
+        out.push_str(&account_line(a));
+        out.push('\n');
     }
     for (unit, n) in hidden {
         out.push_str(&format!("  … {n} more addresses in {unit} (--all shows them)\n"));
     }
     page(&out, pager).await
+}
+
+pub fn account_line(a: &Value) -> String {
+    let unit = a["unit"].as_str().unwrap_or_default();
+    let source = a["source"].as_str().unwrap_or_default();
+    let address = match a["address"].as_str().and_then(|s| s.parse::<alloy::primitives::Address>().ok()) {
+        Some(address) => address.to_checksum(None),
+        None => "(address unknown until first unlock)".into(),
+    };
+    let marker = if a["selected"].as_bool().unwrap_or(false) { "*" } else { " " };
+    let status = match () {
+        _ if source == "safe" => a["threshold"].as_str().unwrap_or("safe"),
+        _ if source == "ledger" => "device",
+        _ if a["unlocked"].as_bool().unwrap_or(false) => "unlocked",
+        _ => "locked",
+    };
+    let index = a["index"].as_u64().map(|i| format!(" #{i}")).unwrap_or_default();
+    let ens = a["ens"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
+    format!("{marker} {address:<42}  {status:<8}  {unit}{index}  ({source}){ens}")
 }
 
 pub async fn export(paths: &Paths, target: &str) -> Result<()> {
@@ -938,7 +944,7 @@ mod tests {
         use crate::{Cli, Command};
         use clap::Parser;
 
-        let parse = |args: &[&str]| Cli::try_parse_from(["rahakott", "queue"].into_iter().chain(args.iter().copied())).unwrap().command;
+        let parse = |args: &[&str]| Cli::try_parse_from(["rahakott", "queue"].into_iter().chain(args.iter().copied())).unwrap().command.unwrap();
         let Command::Queue {
             command: Some(QueueCommand::Approve { target: Some(QueueTarget::Account(safe)), args }),
             ..
@@ -1025,7 +1031,7 @@ mod tests {
         use clap::Parser;
 
         for args in [vec!["connect"], vec!["connect", "local"], vec!["disconnect"], vec!["chain", "base"]] {
-            let command = Cli::try_parse_from(std::iter::once("rahakott").chain(args)).unwrap().command;
+            let command = Cli::try_parse_from(std::iter::once("rahakott").chain(args)).unwrap().command.unwrap();
             let origin = match command {
                 Command::Connect { origin } | Command::Disconnect { origin } => origin,
                 Command::Chain { origin, chain } if chain == "base" => origin,
@@ -1033,7 +1039,7 @@ mod tests {
             };
             assert_eq!(origin_key(origin.as_deref()), rpc::parse_origin(None));
         }
-        let command = Cli::try_parse_from(["rahakott", "chain", "app.example.org", "base"]).unwrap().command;
+        let command = Cli::try_parse_from(["rahakott", "chain", "app.example.org", "base"]).unwrap().command.unwrap();
         assert!(matches!(command, Command::Chain { origin: Some(o), chain } if o == "app.example.org" && chain == "base"));
         let address = alloy::primitives::Address::ZERO.to_string();
         assert!(Cli::try_parse_from(["rahakott", "connect", &address]).is_err());
