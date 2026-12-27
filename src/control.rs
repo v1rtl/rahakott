@@ -90,7 +90,7 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 }
                 tokio::select! {
                     _ = events.recv() => {}
-                    // Signer state and keystore files can change without a dapp event.
+                    // Keystore files can change without a wallet event.
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                     _ = lines.next_line() => return Ok(()),
                 }
@@ -146,7 +146,8 @@ fn wallet_snapshot(d: &Daemon) -> Value {
     let connections: Vec<_> = connections.into_iter().map(|(account, origin, id)| {
         json!({"account": account, "origin": origin, "chain": d.chain_label(id)})
     }).collect();
-    json!({"accounts": d.account_views(), "connections": connections})
+    let lock_epoch = d.keyring.lock().unwrap().lock_epoch();
+    json!({"accounts": d.account_views(), "connections": connections, "lockEpoch": lock_epoch})
 }
 
 /// Send progress lines before the final response, including events queued just as the request finished.
@@ -200,6 +201,8 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
     struct Unlock {
         target: String,
         password: String,
+        #[serde(rename = "lockEpoch")]
+        lock_epoch: Option<u64>,
     }
     #[derive(Deserialize)]
     struct Id {
@@ -279,11 +282,11 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
             Ok(json!({ "address": address, "name": name, "chainId": chain_id }))
         }
         "unlock" => {
-            let Unlock { target, password } = param(p)?;
-            Ok(d.unlock(&target, password).await?)
+            let Unlock { target, password, lock_epoch } = param(p)?;
+            Ok(d.unlock(&target, password, lock_epoch).await?)
         }
         "export" => {
-            let Unlock { target, password } = param(p)?;
+            let Unlock { target, password, .. } = param(p)?;
             d.export(&target, password).await
         }
         "remove" => {

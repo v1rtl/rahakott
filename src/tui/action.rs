@@ -29,8 +29,16 @@ impl Action {
     pub async fn submit(mut self, paths: Paths, instance: String) -> Result<String> {
         let mut c = client::connect(&paths, &instance).await?;
         let select = self.params.as_object_mut().and_then(|p| p.remove("select"));
+        let request = self.params["id"].as_u64();
         let result = match c.call(self.method, self.params).await {
             Err(e) if e.code == ControlError::PENDING => return Ok(e.message),
+            Err(e) if e.code == ControlError::TRANSPORT => {
+                let Some(id) = request else { return Err(e.into()) };
+                if let Ok(state) = client::request_state(&paths, &instance, id).await {
+                    anyhow::bail!("#{id} outcome unknown ({state}) · verify before retrying");
+                }
+                return Err(e.into());
+            }
             result => result?,
         };
         if self.method == "unlock" {
@@ -67,7 +75,12 @@ pub async fn preview(paths: Paths, instance: String, item: Item, execute: bool) 
     let mut c = client::connect(&paths, &instance).await?;
     let id = item.id;
     let preview = c.call("queue_approve", json!({"id":id,"revision":item.revision,"dryRun":true})).await?;
-    cli::check_simulation(&item, &preview, false)?;
+    prepare(&item, &preview, execute)
+}
+
+pub(super) fn prepare(item: &Item, preview: &Value, execute: bool) -> Result<Action> {
+    let id = item.id;
+    cli::check_simulation(item, preview, false)?;
     let mut action = Action::new("queue_approve", json!({"id":id,"revision":item.revision}), format!("Approve #{id}"));
     let rows = match preview.get("details") {
         Some(v) => serde_json::from_value(v.clone())?,
@@ -76,7 +89,22 @@ pub async fn preview(paths: Paths, instance: String, item: Item, execute: bool) 
     for warning in preview["warnings"].as_array().into_iter().flatten() {
         action.details.push_str(&format!("Warning: {}\n", warning.as_str().unwrap_or_default()));
     }
-    if let Some(safe) = preview.get("safe") {
+    let proposer = &preview["safe"]["proposer"];
+    if !proposer.is_null() {
+        ensure!(!execute, "A proposer request cannot execute the transaction");
+        let address = proposer["address"].as_str().ok_or_else(|| anyhow::anyhow!("Missing Safe proposer address"))?;
+        action.title = format!("Propose #{id}");
+        action.params["proposeAs"] = json!(address);
+        action.params["passwords"] = json!({});
+        action.details.push_str(&format!("Propose as {address} without signing as an owner\n"));
+        if proposer["registered"] == false {
+            action.details.push_str("Warning: this proposer isn't registered with the Safe Transaction Service\n");
+        }
+        if proposer["needsPassword"] == true {
+            action.passwords.push(address.to_owned());
+        }
+        action.ledger = proposer["ledger"] == true;
+    } else if let Some(safe) = preview.get("safe") {
         let signers = safe["signers"].as_array().cloned().unwrap_or_default();
         action.params["passwords"] = json!({});
         action.params["signers"] = json!(signers);
@@ -123,7 +151,7 @@ pub async fn preview(paths: Paths, instance: String, item: Item, execute: bool) 
         }
         action.ledger = preview["ledger"] == true;
     }
-    action.details.push_str(&details(&item, &rows));
+    action.details.push_str(&details(item, &rows));
     for change in preview["changes"].as_array().into_iter().flatten() {
         action.details.push_str(&format!("\nEdit: {change}"));
     }

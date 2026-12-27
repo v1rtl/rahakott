@@ -37,6 +37,8 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum WalletEvent {
     AccountsChanged,
+    /// Local clients only: locking a key doesn't change a dapp's account permissions.
+    SignersChanged,
     ChainChanged { origin: String },
     ChainsChanged,
     AssetsChanged { account: Address, assets: Value },
@@ -405,7 +407,10 @@ impl Daemon {
         views
     }
 
-    pub async fn unlock(&self, target: &str, password: String) -> Result<Value, ControlError> {
+    pub async fn unlock(&self, target: &str, password: String, lock_epoch: Option<u64>) -> Result<Value, ControlError> {
+        // Independent TUI sockets can deliver a later lock before this unlock.
+        let current = self.keyring.lock().unwrap().lock_epoch();
+        let started = lock_epoch.unwrap_or(current).min(current);
         self.rescan();
         let unit = self.keyring.lock().unwrap().resolve(target)?;
         let signers = decrypt(unit.clone(), password).await?;
@@ -414,7 +419,8 @@ impl Daemon {
             self.update_state(|state| Ok(state.foundry_addresses.insert(k.path.clone(), addresses[0])))?;
             self.rescan();
         }
-        self.keyring.lock().unwrap().insert(signers);
+        self.keyring.lock().unwrap().finish_unlock(&unit, started, signers)?;
+        self.emit(WalletEvent::SignersChanged);
         tracing::info!(unit = unit.label(), ?addresses, "unlocked");
         Ok(json!({ "unit": unit.label(), "source": unit.source(), "addresses": addresses }))
     }
@@ -422,7 +428,10 @@ impl Daemon {
     pub fn lock(&self, target: Option<&str>) -> Result<Vec<Address>, ControlError> {
         let mut keyring = self.keyring.lock().unwrap();
         let unit = target.map(|t| keyring.resolve(t)).transpose()?;
-        Ok(keyring.lock(unit.as_ref()))
+        let locked = keyring.lock(unit.as_ref());
+        drop(keyring);
+        self.emit(WalletEvent::SignersChanged);
+        Ok(locked)
     }
 
     pub fn select(&self, target: &str) -> Result<Address, ControlError> {
@@ -770,12 +779,15 @@ impl Daemon {
                         ControlError::PENDING => Some(err.message.clone()),
                         _ => Some(format!("approval failed: {}", err.message)),
                     };
-                    // Signatures can survive a failed execution. Publish the same state
-                    // that the next approval will use, even if Safe sync has no changes.
-                    if let Some(Payload::SafeTx(tx)) = payload {
-                        item.summary = tx.summary();
-                        item.details = tx.details();
-                        item.data = tx.data();
+                    // Fee edits, refreshed nonces and Safe signatures can survive a failed attempt.
+                    let display = match payload {
+                        // The original summary may identify a Safe deployment. Fee and nonce edits don't change it.
+                        Some(Payload::Transaction(tx)) => Some((item.summary.clone(), tx.details(), tx.data())),
+                        Some(Payload::SafeTx(tx)) => Some((tx.summary(), tx.details(), tx.data())),
+                        _ => None,
+                    };
+                    if let Some(display) = display {
+                        (item.summary, item.details, item.data) = display;
                         self.ens.annotate(self, item.chain_id, &mut item.details).await;
                     }
                     self.queue.release(item, note, payload.clone());

@@ -53,8 +53,12 @@ fn panel(frame: &mut Frame, area: Rect, title: &str, body: &str, scroll: &mut u1
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
-    let [header, tabs, body, status, footer] =
-        Layout::vertical([Length(1), Length(1), Min(1), Length(1), Length(1)]).areas(frame.area());
+    let [header, tabs, body, progress, status, footer] =
+        Layout::vertical([Length(1), Length(1), Min(1), Length(u16::from(app.busy.is_some())), Length(1), Length(1)])
+            .areas(frame.area());
+    if let Some(busy) = &app.busy {
+        frame.render_widget(Paragraph::new(busy.as_str()).style(accent()), progress);
+    }
     let selected = app
         .accounts()
         .find(|a| a["selected"] == true)
@@ -142,8 +146,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
         format!("Search: {}▏", app.pages[app.tab as usize].query)
     } else if let Some(notice) = app.notice(std::time::Instant::now()) {
         notice.to_owned()
-    } else if let Some(busy) = &app.busy {
-        busy.clone()
     } else if app.tab == Tab::Safe && app.refreshing {
         "Refreshing proposals…".into()
     } else if app.tab == Tab::Safe && !app.safe_error.is_empty() {
