@@ -1,5 +1,5 @@
-//! The control socket: a Unix socket (mode 0600) carrying newline-delimited JSON. The CLI, and
-//! later the TUI and GUI, use it to unlock keys and work the queue. Passwords never touch the
+//! The control socket: a Unix socket (mode 0600) carrying newline-delimited JSON. The CLI,
+//! TUI and other clients use it to unlock keys and work the queue. Passwords never touch the
 //! TCP JSON-RPC port.
 
 use std::{path::Path, sync::Arc};
@@ -78,6 +78,24 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 continue;
             }
         };
+        if req.method == "wallet_subscribe" {
+            let mut events = d.events.subscribe();
+            let mut previous = Value::Null;
+            loop {
+                let snapshot = wallet_snapshot(&d);
+                if snapshot != previous {
+                    let line = if previous.is_null() { json!({"result": &snapshot}) } else { snapshot.clone() };
+                    write.write_all(format!("{line}\n").as_bytes()).await?;
+                    previous = snapshot;
+                }
+                tokio::select! {
+                    _ = events.recv() => {}
+                    // Signer state and keystore files can change without a dapp event.
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = lines.next_line() => return Ok(()),
+                }
+            }
+        }
         if req.method == "queue_subscribe" {
             let mut events = d.queue.events.subscribe();
             let ack = Response { result: Some(json!(d.queue.list())), error: None };
@@ -86,6 +104,7 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 tokio::select! {
                     event = events.recv() => match event {
                         Ok(event) => write.write_all(format!("{}\n", serde_json::to_string(&event)?).as_bytes()).await?,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) if req.params["resync"] == true => return Ok(()),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => return Ok(()),
                     },
@@ -111,6 +130,23 @@ async fn client(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         write.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
     }
     Ok(())
+}
+
+fn wallet_snapshot(d: &Daemon) -> Value {
+    let mut connections = vec![];
+    {
+        let state = d.state.lock().unwrap();
+        for (account, origins) in &state.permissions {
+            for origin in origins.keys() {
+                let chain = state.origins.get(origin).map_or(d.config.default_chain, |o| o.chain_id);
+                connections.push((*account, origin.clone(), chain));
+            }
+        }
+    }
+    let connections: Vec<_> = connections.into_iter().map(|(account, origin, id)| {
+        json!({"account": account, "origin": origin, "chain": d.chain_label(id)})
+    }).collect();
+    json!({"accounts": d.account_views(), "connections": connections})
 }
 
 /// Send progress lines before the final response, including events queued just as the request finished.
@@ -187,6 +223,16 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
 
     let p = &req.params;
     match req.method.as_str() {
+        "instance" => {
+            static ID: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
+            Ok(json!(ID.to_string()))
+        }
+        "disconnect_account" => {
+            #[derive(Deserialize)]
+            struct Disconnect { account: Address, origin: String }
+            let Disconnect { account, origin } = param(p)?;
+            Ok(json!(d.disconnect_account(Some(account), &origin)?))
+        }
         "status" => Ok(json!({
             "version": CLIENT_VERSION,
             "listen": d.config.listen,
