@@ -121,12 +121,35 @@ async fn disconnect_only_revokes_the_specified_grant_and_updates_subscribers() {
     let mut watcher = Client::for_test(d.clone());
     let state = watcher.call("wallet_subscribe", json!({})).await.unwrap();
     assert_eq!(state["connections"].as_array().unwrap().len(), 2);
-    let mut client = Client::for_test(d.clone());
-    client.call("disconnect_account", json!({"account":first,"origin":"app.example"})).await.unwrap();
-    let line = tokio::time::timeout(Duration::from_secs(3), watcher.next_line()).await.unwrap().unwrap();
-    let state: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(state["connections"].as_array().unwrap().len(), 1);
-    assert_eq!(state["connections"][0]["account"], json!(second));
+    let instance = Client::for_test(d.clone()).call("instance", json!({})).await.unwrap();
+    let mut app = App::default();
+    app.update(Update::Connected(instance.as_str().unwrap().into(), state, vec![]));
+    app.tab = Tab::Connections;
+    tokio::select! {
+        biased;
+        result = crate::control::serve(d.clone()) => panic!("control server exited: {result:?}"),
+        _ = async {
+            for details in [true, false] {
+                let rows = app.rows();
+                let index = app.reconcile(&rows);
+                if details {
+                    app.key(&d.paths, KeyCode::Enter, &rows, index);
+                    assert!(render(&mut app, 100).contains("d disconnect"));
+                }
+                app.key(&d.paths, KeyCode::Char('d'), &rows, index);
+                assert!(matches!(app.mode, Mode::Browse));
+                let result = app.jobs.join_next().await.unwrap().unwrap().unwrap();
+                app.finish(Ok(result));
+                let line = tokio::time::timeout(Duration::from_secs(3), watcher.next_line()).await.unwrap().unwrap();
+                app.update(Update::Wallet(serde_json::from_str(&line).unwrap()));
+                if details {
+                    assert_eq!(app.rows().len(), 1);
+                    assert_eq!(app.wallet["connections"][0]["account"], json!(second));
+                }
+            }
+        } => {}
+    }
+    assert!(app.rows().is_empty());
     assert_eq!(d.selected(), Some(second));
     std::fs::remove_dir_all(home).unwrap();
 }

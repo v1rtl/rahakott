@@ -57,6 +57,7 @@ enum Mode {
 }
 
 enum ResultEvent {
+    Disconnect(Result<String>),
     Preview(Action),
     Done(String),
     Safes(Vec<Value>),
@@ -165,6 +166,10 @@ impl App {
     }
 
     fn finish(&mut self, result: Result<ResultEvent>) {
+        if let Ok(ResultEvent::Disconnect(outcome)) = result {
+            self.notify(outcome.unwrap_or_else(|e| e.to_string()));
+            return;
+        }
         if let Ok(ResultEvent::Safes(results)) = result {
             self.refreshing = false;
             let mut errors = vec![];
@@ -233,6 +238,27 @@ impl App {
             }
             self.mode = Mode::Browse;
             self.scroll = 0;
+            return false;
+        }
+        if key == Char('d') && self.tab == Tab::Connections && matches!(self.mode, Mode::Browse | Mode::Details) {
+            let Some(instance) = self.instance.clone() else {
+                self.notify("Disconnected from daemon · waiting to reconnect");
+                return false;
+            };
+            if let Some(Row { target: Target::Connection(c), .. }) = rows.get(index) {
+                self.mode = Mode::Browse;
+                let action = Action::new(
+                    "disconnect_account",
+                    json!({"account":c["account"],"origin":c["origin"]}),
+                    format!("Disconnect {}", crate::rpc::origin_label(c["origin"].as_str().unwrap_or_default())),
+                );
+                // Revocation must remain available while another request waits for a signer.
+                self.notify(format!("{}…", action.title));
+                let future = action.submit(paths.clone(), instance);
+                self.jobs.spawn(async move { Ok(ResultEvent::Disconnect(future.await)) });
+            } else {
+                self.notify("No connection selected");
+            }
             return false;
         }
         match &mut self.mode {
@@ -346,15 +372,6 @@ impl App {
                 } else {
                     self.submit(paths, Action::new("lock", json!({"target":unit}), format!("Lock {unit}")));
                 }
-            }
-            (Target::Connection(c), Char('d')) => {
-                let mut action = Action::new(
-                    "disconnect_account",
-                    json!({"account":c["account"],"origin":c["origin"]}),
-                    "Disconnect dapp".into(),
-                );
-                action.details = row.details.clone();
-                self.mode = Mode::Confirm(action);
             }
             (Target::Request(id), Char('r')) if self.tab == Tab::Queue => {
                 let mut action = Action::new("queue_reject", json!({"id":id}), format!("Reject #{id}"));

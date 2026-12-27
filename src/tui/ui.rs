@@ -74,7 +74,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
         }
         Mode::Details => {
             panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), app.scroll);
-            "↑↓ scroll   Esc back"
+            if app.tab == Tab::Connections { "d disconnect   Esc back" } else { "↑↓ scroll   Esc back" }
         }
         Mode::Confirm(action) => {
             panel(frame, body, &format!("{}?", action.title), &action.details, app.scroll);
