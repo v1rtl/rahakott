@@ -98,10 +98,25 @@ async fn session(paths: &Paths, tx: &Sender<Update>) -> Result<()> {
             line = queue.next_line() => Update::Queue(serde_json::from_str(&line?)?),
             result = &mut lookup, if loading => {
                 loading = false;
-                Update::Names(result?)
+                match result {
+                    Ok(names) => Update::Names(names),
+                    Err(_) => continue,
+                }
             }
         };
         tx.send(update).await?;
+    }
+}
+
+pub async fn request_state(paths: &Paths, instance: &str, id: u64) -> Result<&'static str> {
+    let mut c = cli::client(paths).await?;
+    if handshake(&mut c).await? != instance {
+        return Ok("daemon restarted");
+    }
+    match c.call("queue_show", json!({"id":id})).await {
+        Ok(_) => Ok("still in queue"),
+        Err(e) if e.code == crate::daemon::ControlError::NOT_QUEUED => Ok("no longer queued"),
+        Err(e) => Err(e.into()),
     }
 }
 

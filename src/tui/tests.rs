@@ -134,6 +134,35 @@ fn disappearing_connection_cannot_retarget_details_shortcut() {
 }
 
 #[tokio::test]
+async fn lost_approval_response_checks_the_daemon_instead_of_the_cached_queue() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths::new(Some(home.clone())).unwrap();
+    let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+    let job = tokio::spawn(approval().submit(paths, "test".into()));
+    for method in ["queue_approve", "queue_show"] {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"result\":\"test\"}\n").await.unwrap();
+        let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(req["method"], method);
+        assert_eq!(req["params"]["id"], 1);
+        if method == "queue_show" {
+            let response = json!({"error":crate::daemon::ControlError::not_queued(1)});
+            write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+        }
+    }
+    let mut app = pending();
+    app.submitted = Some(Submission { instance: "test".into(), id: 1 });
+    app.finish(ResultEvent::Submitted(job.await.unwrap()));
+    assert!(app.notices.iter().any(|n| n.contains("outcome unknown (no longer queued)")));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_keeps_action_socket_and_reports_lost_responses() {
     let mut app = pending();
     app.submitted = Some(Submission { instance: "test".into(), id: 1 });
@@ -164,18 +193,125 @@ fn older_safe_refresh_cannot_repopulate_removed_safes() {
 }
 
 #[tokio::test]
-async fn locks_do_not_replace_an_in_progress_approval() {
-    let mut app = pending();
-    app.tab = Tab::Accounts;
-    app.wallet = json!({"accounts":[{"unit":"foundry:main","source":"foundry","unlocked":true}]});
-    app.busy = Some("Confirm on Ledger".into());
-    press(&mut app, KeyCode::Char('l'));
-    press(&mut app, KeyCode::Char('L'));
-    press(&mut app, KeyCode::Char('y'));
-    assert_eq!(app.jobs.len(), 2);
-    assert_eq!(app.busy.as_deref(), Some("Confirm on Ledger"));
+async fn later_lock_invalidates_unlock_during_decryption() {
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(uuid::Uuid::new_v4().to_string());
+    let paths = Paths::new(Some(home.clone())).unwrap();
+    let keys = home.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("ring"), crate::keystore::frame::tests::ring_fixture("test")).unwrap();
+    let config = Config { offline: true, foundry_keystores: vec![], frame_signers: Some(keys), ..Default::default() };
+    let d = Daemon::new(config, paths).unwrap();
+    let unlock = d.unlock("frame:c0ffee00", "test".into(), None);
+    tokio::pin!(unlock);
+    // Poll through the first await (decryption), then lock before letting unlock resume.
+    tokio::select! {
+        biased;
+        result = &mut unlock => panic!("unexpected synchronous unlock: {result:?}"),
+        _ = async {} => { d.lock(None).unwrap(); }
+    }
+    assert!(unlock.await.unwrap_err().message.contains("unlock cancelled"));
+    let accounts = d.account_views();
+    assert_eq!(accounts.len(), 2);
+    assert!(accounts.iter().all(|a| !a.unlocked));
+    std::fs::remove_dir_all(home).unwrap();
 }
 
+#[tokio::test]
+async fn locks_do_not_replace_an_in_progress_approval() {
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(uuid::Uuid::new_v4().to_string());
+    let paths = Paths::new(Some(home.clone())).unwrap();
+    let keys = home.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let address = signer.address();
+    std::fs::write(keys.join("main"), json!({"version":3,"address":address,"crypto":{}}).to_string()).unwrap();
+    let config = Config {
+        offline: true,
+        foundry_keystores: vec![keys],
+        frame_signers: Some(home.join("frame")),
+        ..Default::default()
+    };
+    let d = Daemon::new(config, paths).unwrap();
+    let mut app = App::default();
+    let instance = client::handshake(&mut Client::for_test(d.clone())).await.unwrap();
+    app.update(Update::Connected(instance, json!({"accounts":d.account_views()}), vec![]));
+    app.busy = Some("Confirm on Ledger".into());
+    tokio::select! {
+        biased;
+        result = crate::control::serve(d.clone()) => panic!("control server exited: {result:?}"),
+        _ = async {
+            for key in ['l','L'] {
+                let (unit,started) = {
+                    let mut ring = d.keyring.lock().unwrap();
+                    let unit = ring.resolve("main").unwrap();
+                    let epoch = ring.lock_epoch();
+                    ring.finish_unlock(&unit,epoch,vec![signer.clone()]).unwrap();
+                    (unit,epoch)
+                };
+                let rows = app.rows();
+                app.key(&d.paths,KeyCode::Char(key),&rows,0);
+                if key == 'L' {
+                    app.key(&d.paths,KeyCode::Char('y'),&rows,0);
+                }
+                let result = app.jobs.join_next().await.unwrap().unwrap();
+                app.finish(result);
+                let mut ring = d.keyring.lock().unwrap();
+                assert!(ring.signer(address).is_none());
+                assert!(ring.finish_unlock(&unit,started,vec![signer.clone()]).is_err());
+                assert!(ring.signer(address).is_none());
+                assert_eq!(app.busy.as_deref(),Some("Confirm on Ledger"));
+            }
+        } => {}
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn navigation_invalidates_a_pending_preview() {
+    for key in [KeyCode::Esc, KeyCode::Tab, KeyCode::Char('1'), KeyCode::Down] {
+        let mut app = pending();
+        app.update(Update::Queue(QueueEvent::Added { item: request(2, Kind::Sign) }));
+        app.preparing = true;
+        app.busy = Some("Preparing #1".into());
+        let generation = app.preview_generation;
+        press(&mut app, key);
+        app.finish(ResultEvent::Preview(generation, Ok(approval())));
+        assert!(app.busy.is_none());
+        assert!(matches!(app.mode, Mode::Browse));
+    }
+}
+
+#[test]
+fn proposer_request_never_signs_as_an_owner() {
+    let item = request(1, Kind::SafeTx);
+    let proposer = Address::repeat_byte(1);
+    let owner = Address::repeat_byte(2);
+    let preview = json!({"safe":{
+        "proposer":{"address":proposer,"registered":true,"needsPassword":true},
+        "signers":[owner],"local":[{"address":owner,"needsPassword":true}],"enough":true,
+        "executors":[{"funded":true,"address":owner}]
+    }});
+    let mut action = action::prepare(&item, &preview, false).unwrap();
+    assert_eq!(action.params["proposeAs"], json!(proposer));
+    assert!(action.params.get("signers").is_none());
+    assert!(action.params.get("execute").is_none());
+    action.password("test".into());
+    assert_eq!(action.params["passwords"][proposer.to_string()], "test");
+    assert!(action::prepare(&item, &preview, true).is_err());
+}
+
+#[test]
+fn notices_cannot_obscure_ledger_progress_or_grow_unbounded() {
+    let mut app = pending();
+    app.busy = Some("Confirm on your Ledger".into());
+    for i in 0..100 {
+        app.notify(format!("Notice {i}"));
+    }
+    let screen = render(&mut app, 90);
+    assert!(screen.contains("Confirm on your Ledger"));
+    assert!(screen.contains("Notice 0"));
+    assert!(app.notices.len() <= 8);
+}
 #[test]
 fn scrolling_stops_at_last_wrapped_line_and_clamps_after_resize() {
     let mut app = pending();

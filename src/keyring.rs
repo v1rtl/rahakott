@@ -108,6 +108,10 @@ pub struct AccountView {
 pub struct Keyring {
     units: Vec<Unit>,
     unlocked: HashMap<Address, PrivateKeySigner>,
+    lock_epoch: u64,
+    locked_all: u64,
+    locked_files: HashMap<PathBuf, u64>,
+    locked_addresses: HashMap<Address, u64>,
 }
 
 impl Keyring {
@@ -213,6 +217,23 @@ impl Keyring {
         !self.unlocked.contains_key(&address) && self.ledger(address).is_none()
     }
 
+    pub fn lock_epoch(&self) -> u64 {
+        self.lock_epoch
+    }
+
+    /// Decryption runs outside the mutex. A later lock wins, including for a keystore
+    /// whose address was unknown when it was locked.
+    pub fn finish_unlock(&mut self, unit: &Unit, started: u64, signers: Vec<PrivateKeySigner>) -> Result<()> {
+        if self.locked_all > started
+            || unit.path().and_then(|path| self.locked_files.get(path)).is_some_and(|epoch| *epoch > started)
+            || signers.iter().any(|s| self.locked_addresses.get(&s.address()).is_some_and(|epoch| *epoch > started))
+        {
+            bail!("{} was locked while unlocking; unlock cancelled", unit.label());
+        }
+        self.insert(signers);
+        Ok(())
+    }
+
     pub fn insert(&mut self, signers: Vec<PrivateKeySigner>) {
         for signer in signers {
             self.unlocked.insert(signer.address(), signer);
@@ -232,9 +253,24 @@ impl Keyring {
 
     /// Locks one unit, or everything when `unit` is `None`. Returns the addresses locked.
     pub fn lock(&mut self, unit: Option<&Unit>) -> Vec<Address> {
+        self.lock_epoch += 1;
         let addresses: Vec<Address> = match unit {
-            None => self.unlocked.keys().copied().collect(),
-            Some(unit) => unit.addresses(),
+            None => {
+                self.locked_all = self.lock_epoch;
+                self.locked_files.clear();
+                self.locked_addresses.clear();
+                self.unlocked.keys().copied().collect()
+            }
+            Some(unit) => {
+                if let Some(path) = unit.path() {
+                    self.locked_files.insert(path.to_owned(), self.lock_epoch);
+                }
+                let addresses = unit.addresses();
+                for &address in &addresses {
+                    self.locked_addresses.insert(address, self.lock_epoch);
+                }
+                addresses
+            }
         };
         addresses.into_iter().filter(|a| self.unlocked.remove(a).is_some()).collect()
     }

@@ -200,11 +200,13 @@ impl Queue {
         let (tx, rx) = watch::channel(None);
         let deadline = (new.kind != Kind::SafeQueued).then(|| Instant::now() + self.timeout);
         let event = QueueEvent::Added { item: item.clone() };
-        self.entries.lock().unwrap().insert(
+        let mut entries = self.entries.lock().unwrap();
+        entries.insert(
             id,
             Entry { item, payload: new.payload, dedupe: new.dedupe, busy: false, deadline, outcome: tx },
         );
         let _ = self.events.send(event);
+        drop(entries);
         Waiter { queue: self.clone(), id, deadline, rx: Some(rx) }
     }
 

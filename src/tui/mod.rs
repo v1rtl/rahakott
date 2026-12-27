@@ -98,6 +98,10 @@ impl App {
     fn notify(&mut self, message: impl Into<String>) {
         let message = message.into();
         if self.notices.back() != Some(&message) {
+            if self.notices.len() >= 8 {
+                // Preserve the currently visible notice; drop the oldest waiting one.
+                self.notices.remove(1);
+            }
             self.notices.push_back(message);
         }
     }
@@ -125,6 +129,14 @@ impl App {
         self.refreshing = false;
         self.safe_results.clear();
         self.safe_error.clear();
+    }
+
+    fn cancel_preview(&mut self) {
+        if self.preparing {
+            self.preview_generation += 1;
+            self.preparing = false;
+            self.busy = None;
+        }
     }
 
     fn reconcile_submission(&mut self) {
@@ -164,11 +176,7 @@ impl App {
                 }
                 self.interrupt("Daemon disconnected");
                 // Submitted actions have their own socket and may still return a definitive result.
-                self.preview_generation += 1;
-                if self.preparing {
-                    self.busy = None;
-                    self.preparing = false;
-                }
+                self.cancel_preview();
                 self.invalidate_safes();
                 self.names.clear();
                 self.notify(error);
@@ -202,6 +210,7 @@ impl App {
             }
         }
         if self.tab == Tab::Safe && self.safes().is_empty() {
+            self.cancel_preview();
             self.tab = Tab::Queue;
             self.interrupt("Safe removed");
         }
@@ -281,11 +290,12 @@ impl App {
                             && e.downcast_ref::<crate::daemon::ControlError>()
                                 .is_some_and(|error| error.code == crate::daemon::ControlError::TRANSPORT) =>
                     {
-                        self.uncertain = submitted;
                         if self.instance.is_none() {
+                            self.uncertain = submitted;
                             self.notify("Approval outcome unknown · waiting to reconnect");
+                        } else if let Some(submission) = submitted {
+                            self.notify(format!("#{} outcome unknown · verify before retrying", submission.id));
                         }
-                        self.reconcile_submission();
                     }
                     Err(e) => self.notify(e.to_string()),
                 }
@@ -323,6 +333,9 @@ impl App {
         let matched = rows.iter().position(|row| Some(&row.key) == page.key.as_ref());
         let index =
             matched.unwrap_or_else(|| page.list.selected().unwrap_or_default().min(rows.len().saturating_sub(1)));
+        if matched.is_none() {
+            self.cancel_preview();
+        }
         if matched.is_none() && matches!(self.mode, Mode::Details) {
             self.mode = Mode::Interrupted("The selected entry is no longer available");
             self.scroll = 0;
@@ -334,6 +347,7 @@ impl App {
     fn key(&mut self, paths: &Paths, key: KeyCode, rows: &[Row], index: usize) -> bool {
         use KeyCode::{BackTab, Backspace, Char, Down, End, Enter, Esc, Home, PageDown, PageUp, Up};
         if key == Esc {
+            self.cancel_preview();
             if matches!(self.mode, Mode::Filter | Mode::Browse) {
                 self.pages[self.tab as usize].query.clear();
             }
@@ -410,6 +424,20 @@ impl App {
         }
         let count = if self.safes().is_empty() { 3 } else { 4 };
         self.scroll = 0;
+        if matches!(
+            key,
+            Char('1'..='4' | 'j' | 'k' | 'g' | 'G' | '/' | '?')
+                | KeyCode::Tab
+                | BackTab
+                | Up
+                | Down
+                | Home
+                | End
+                | PageDown
+                | PageUp
+        ) {
+            self.cancel_preview();
+        }
         match key {
             Char('q') => return true,
             Char('?') => self.mode = Mode::Help,
@@ -465,8 +493,11 @@ impl App {
             (Target::Account(a), Char('u' | 'l')) if a["source"] != "safe" && a["source"] != "ledger" => {
                 let unit = a["unit"].as_str().unwrap_or_default();
                 if key == Char('u') {
-                    let mut action =
-                        Action::new("unlock", json!({"target":unit,"select":a["address"]}), format!("Unlock {unit}"));
+                    let mut action = Action::new(
+                        "unlock",
+                        json!({"target":unit,"select":a["address"],"lockEpoch":self.wallet["lockEpoch"]}),
+                        format!("Unlock {unit}"),
+                    );
                     action.passwords.push(unit.to_owned());
                     self.submit(paths, action);
                 } else {
