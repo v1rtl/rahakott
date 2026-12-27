@@ -112,10 +112,11 @@ impl Poller {
     async fn poll(&mut self, d: &Daemon, chain_id: u64) -> Result<Vec<Value>, RpcError> {
         match self {
             Self::Heads { last } => {
-                let head = block_number(d, chain_id).await?;
-                let from = (*last + 1).max(head.saturating_sub(MAX_BLOCKS_PER_POLL - 1));
+                let Some((from, to)) = next_range(*last, block_number(d, chain_id).await?) else {
+                    return Ok(vec![]);
+                };
                 let mut heads = vec![];
-                for number in from..=head {
+                for number in from..=to {
                     let mut block = d.raw(chain_id, "eth_getBlockByNumber", json!([format!("{number:#x}"), false])).await?;
                     if let Some(block) = block.as_object_mut() {
                         // newHeads carries the header only.
@@ -128,28 +129,46 @@ impl Poller {
                     heads.push(block);
                 }
                 // A failed poll discards the entire vector, so commit only a complete range.
-                *last = (*last).max(head);
+                *last = to;
                 Ok(heads)
             }
             Self::Logs { last, filter } => {
-                let head = block_number(d, chain_id).await?;
-                if head <= *last {
+                let Some((from, to)) = next_range(*last, block_number(d, chain_id).await?) else {
                     return Ok(vec![]);
-                }
-                let from = (*last + 1).max(head.saturating_sub(MAX_BLOCKS_PER_POLL - 1));
+                };
                 let mut query = filter.clone();
                 query["fromBlock"] = json!(format!("{from:#x}"));
-                query["toBlock"] = json!(format!("{head:#x}"));
-                let logs = d.raw(chain_id, "eth_getLogs", json!([query])).await?;
-                *last = head;
-                Ok(logs.as_array().cloned().unwrap_or_default())
+                query["toBlock"] = json!(format!("{to:#x}"));
+                let Value::Array(logs) = d.raw(chain_id, "eth_getLogs", json!([query])).await? else {
+                    return Err(RpcError::internal("invalid eth_getLogs response"));
+                };
+                *last = to;
+                Ok(logs)
             }
             Self::Pending { filter } => {
-                let hashes = d.raw(chain_id, "eth_getFilterChanges", json!([filter])).await?;
-                Ok(hashes.as_array().cloned().unwrap_or_default())
+                match d.raw(chain_id, "eth_getFilterChanges", json!([filter])).await {
+                    Ok(Value::Array(hashes)) => Ok(hashes),
+                    Ok(_) => Err(RpcError::internal("invalid eth_getFilterChanges response")),
+                    Err(err) if missing_filter(&err.message) => {
+                        *filter = d.raw(chain_id, "eth_newPendingTransactionFilter", json!([])).await?;
+                        tracing::warn!(chain_id, "replaced expired pending filter; pending transactions may have been missed");
+                        Ok(vec![])
+                    }
+                    Err(err) => Err(err),
+                }
             }
         }
     }
+}
+
+fn next_range(last: u64, head: u64) -> Option<(u64, u64)> {
+    (last < head).then(|| (last + 1, head.min(last.saturating_add(MAX_BLOCKS_PER_POLL))))
+}
+
+fn missing_filter(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("filter") && ["not found", "unknown filter", "expired", "does not exist", "invalid filter id"]
+        .iter().any(|reason| message.contains(reason))
 }
 
 async fn block_number(d: &Daemon, chain_id: u64) -> Result<u64, RpcError> {
@@ -168,6 +187,46 @@ fn notification(sub_id: &str, result: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_filter_survives_transient_errors_and_is_replaced_on_expiry() {
+        let (d, rpc) = Daemon::mock();
+        let mut poller = Poller::Pending { filter: json!("0x42") };
+        rpc.push_failure_msg("temporary failure");
+        assert!(poller.poll(&d, 1).await.is_err());
+        rpc.push_failure_msg("Filter not found");
+        rpc.push_success(&"0x43");
+        assert!(poller.poll(&d, 1).await.unwrap().is_empty());
+        rpc.push_success(&json!(["0xabc"]));
+        assert_eq!(poller.poll(&d, 1).await.unwrap(), vec![json!("0xabc")]);
+        let requests = rpc.requests();
+        assert_eq!(requests[1].params().unwrap().get(), r#"["0x42"]"#);
+        assert_eq!(requests[2].method(), "eth_newPendingTransactionFilter");
+        assert_eq!(requests[3].params().unwrap().get(), r#"["0x43"]"#);
+    }
+
+    #[tokio::test]
+    async fn heads_and_logs_catch_up_oldest_first_across_polls() {
+        let (d, rpc) = Daemon::mock();
+        let mut heads = Poller::Heads { last: 0 };
+        let mut logs = Poller::Logs { last: 0, filter: json!({}) };
+        for (from, to) in [(1, 32), (33, 35)] {
+            rpc.push_success(&"0x23");
+            let blocks: Vec<_> = (from..=to).map(|n| json!({"number": format!("{n:#x}")})).collect();
+            for block in &blocks {
+                rpc.push_success(block);
+            }
+            assert_eq!(heads.poll(&d, 1).await.unwrap(), blocks);
+
+            rpc.push_success(&"0x23");
+            rpc.push_success(&json!([]));
+            logs.poll(&d, 1).await.unwrap();
+            let requests = rpc.requests();
+            let params = requests.last().unwrap().params().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(params.get()).unwrap(),
+                json!([{"fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}")}]));
+        }
+    }
 
     #[tokio::test]
     async fn failed_head_range_replays_from_the_first_undelivered_block() {
