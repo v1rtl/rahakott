@@ -84,7 +84,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
         }
         Mode::Details => {
             panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), &mut app.scroll);
-            if app.tab == Tab::Connections { "d disconnect   Esc back" } else { "↑↓ scroll   Esc back" }
+            match app.tab {
+                Tab::Connections => "d disconnect   Esc back",
+                Tab::Queue => "a approve   r reject   e execute Safe   ↑↓ scroll   Esc back",
+                Tab::Safe if matches!(row.map(|r| &r.target), Some(Target::Request(_))) => {
+                    "s sign   e execute   ↑↓ scroll   Esc back"
+                }
+                _ => "↑↓ scroll   Esc back",
+            }
         }
         Mode::Confirm(action) => {
             panel(frame, body, &format!("{}?", action.title), &action.details, &mut app.scroll);

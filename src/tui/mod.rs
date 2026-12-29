@@ -350,7 +350,11 @@ impl App {
             self.cancel_preview();
         }
         if matched.is_none() && matches!(self.mode, Mode::Details) {
-            self.mode = Mode::Interrupted("The selected entry is no longer available");
+            // Queue actions require confirmation; disconnect acts immediately on the selected row.
+            self.mode = match self.tab {
+                Tab::Queue | Tab::Safe => Mode::Browse,
+                _ => Mode::Interrupted("The selected entry is no longer available"),
+            };
             self.scroll = 0;
         }
         self.select(rows, index);
@@ -416,6 +420,8 @@ impl App {
                 }
                 return false;
             }
+            // Reuse the list's connection, busy and request-kind checks.
+            Mode::Details if matches!(self.tab, Tab::Queue | Tab::Safe) && matches!(key, Char('a' | 'r' | 's' | 'e')) => {}
             Mode::Help | Mode::Details | Mode::Confirm(_) => {
                 match key {
                     Char('y') if matches!(self.mode, Mode::Confirm(_)) => {
@@ -527,6 +533,7 @@ impl App {
                 if key != Char('a') && !matches!(item.kind, Kind::SafeQueued | Kind::SafeTx) {
                     return;
                 }
+                self.mode = Mode::Browse;
                 self.busy = Some(format!("Preparing #{id}…"));
                 self.preparing = true;
                 let generation = self.preview_generation;

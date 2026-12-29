@@ -121,6 +121,64 @@ fn interrupted_password_never_routes_input_to_shortcuts() {
 }
 
 #[test]
+fn externally_approved_request_returns_from_details_to_live_queue() {
+    let mut app = pending();
+    app.update(Update::Queue(QueueEvent::Added { item: request(2, Kind::Transaction) }));
+    for id in [1, 2] {
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Details));
+        app.update(Update::Queue(QueueEvent::Removed { id, reason: "approved".into() }));
+        let screen = render(&mut app, 90);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert!(screen.contains(if id == 1 { "Request 2" } else { "No pending requests" }));
+    }
+    press(&mut app, KeyCode::Char('1'));
+    assert!(app.tab == Tab::Accounts);
+}
+
+#[tokio::test]
+async fn transaction_details_preview_then_confirm_before_submitting() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths::new(Some(home.clone())).unwrap();
+    let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+    let mut app = pending();
+    app.items.insert(1, request(1, Kind::Transaction));
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&mut app, 90).contains("a approve"));
+    for key in ['a', 'y'] {
+        let rows = app.rows();
+        assert!(!app.key(&paths, KeyCode::Char(key), &rows, 0));
+        assert_eq!(app.jobs.len(), 1);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"result\":\"test\"}\n").await.unwrap();
+        let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(req["method"], "queue_approve");
+        assert_eq!(req["params"]["id"], 1);
+        assert_eq!(req["params"]["revision"], 0);
+        assert_eq!(req["params"]["dryRun"] == true, key == 'a');
+        if key == 'y' {
+            app.update(Update::Queue(QueueEvent::Removed { id: 1, reason: "approved".into() }));
+            assert!(render(&mut app, 90).contains("No pending requests"));
+        }
+        write.write_all(b"{\"result\":{}}\n").await.unwrap();
+        let result = app.jobs.join_next().await.unwrap().unwrap();
+        app.finish(result);
+        if key == 'a' {
+            assert!(render(&mut app, 90).contains("Approve #1?"));
+            assert!(app.jobs.is_empty());
+        }
+    }
+    assert!(app.busy.is_none());
+    assert!(render(&mut app, 90).contains("Approve #1 · done"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn disappearing_connection_cannot_retarget_details_shortcut() {
     let mut app = pending();
     app.tab = Tab::Connections;
