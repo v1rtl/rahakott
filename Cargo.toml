@@ -1,6 +1,6 @@
 [package]
 name = "rahakott"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 description = "An Ethereum CLI wallet with local key storage and human-readable transaction previews"
 license = "MIT"
