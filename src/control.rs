@@ -621,7 +621,12 @@ async fn call(d: &Arc<Daemon>, req: Request, progress: Option<tokio::sync::mpsc:
                 (Some(id), false) if !filter.is_empty() && !d.queue.ids(filter).contains(&id) => {
                     return Err(ControlError::new(format!("no queued request #{id} matches the filters")));
                 }
-                (Some(id), false) => vec![id],
+                (Some(id), false) => {
+                    if let Some((item, _)) = d.queue.get(id) {
+                        item.ensure_actionable()?;
+                    }
+                    vec![id]
+                }
                 (None, true) => d.queue.ids(filter),
                 _ => return Err(ControlError::new("pass either an id or --all")),
             };

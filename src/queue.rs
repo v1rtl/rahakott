@@ -38,7 +38,7 @@ pub enum Kind {
     Extension,
     /// A transaction a dapp sent from a Safe.
     SafeTx,
-    /// A transaction in a Safe's own queue that a keystore owner can sign or execute.
+    /// A synced Safe proposal, including fully signed ones waiting for their nonce.
     SafeQueued,
 }
 
@@ -85,6 +85,19 @@ pub struct Item {
     /// Kind-specific machine-readable data (decoded call, typed data, fee fields…).
     pub data: Value,
     pub history: Vec<String>,
+}
+
+impl Item {
+    pub fn waiting_for(&self) -> Option<&str> {
+        if self.kind == Kind::SafeQueued { self.data["waitingFor"].as_str() } else { None }
+    }
+
+    pub fn ensure_actionable(&self) -> Result<(), ControlError> {
+        if let Some(nonce) = self.waiting_for() {
+            return Err(ControlError::new(format!("request #{} is read only: waiting for Safe nonce {nonce}", self.id)));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -284,6 +297,7 @@ impl Queue {
         let mut entries = self.entries.lock().unwrap();
         self.expire(&mut entries, id);
         let entry = entries.get_mut(&id).ok_or_else(|| ControlError::not_queued(id))?;
+        entry.item.ensure_actionable()?;
         if revision.is_some_and(|r| r != entry.item.revision) {
             return Err(ControlError::new(format!("request #{id} changed; review it again")));
         }

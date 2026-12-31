@@ -72,7 +72,7 @@ impl App {
                 }
             }
             Tab::Queue => {
-                for item in self.items.values().filter(|i| i.kind != Kind::SafeQueued) {
+                for item in self.queue_items() {
                     rows.push(Row {
                         key: item.id.to_string(),
                         label: format!(
@@ -84,7 +84,7 @@ impl App {
                             item.summary
                         ),
                         details: action::details(item, &item.details),
-                        target: Target::Request(item.id),
+                        target: request_target(item),
                     });
                 }
             }
@@ -97,20 +97,23 @@ impl App {
         rows
     }
 
-    // The service also returns proposals we cannot act on. Prefer live queue entries by hash.
-    pub fn safe_rows(&self) -> Vec<Row> {
-        let mut rows = vec![];
+    pub fn queue_items(&self) -> impl Iterator<Item = &crate::queue::Item> {
         let mismatches: std::collections::BTreeSet<_> = self.safe_results.iter()
             .flat_map(|s| s["chains"].as_array().into_iter().flatten())
             .flat_map(|c| c["txs"].as_array().into_iter().flatten())
             .filter(|t| t["hashMismatch"] == true)
             .map(|t| text(&t["safeTxHash"]))
             .collect();
-        for item in self.items.values().filter(|i| i.kind == Kind::SafeQueued) {
+        self.items.values().filter(move |item| {
+            item.kind != Kind::SafeQueued || !mismatches.contains(text(&item.data["safeTxHash"]))
+        })
+    }
+
+    // The service also returns proposals we cannot act on. Prefer live queue entries by hash.
+    pub fn safe_rows(&self) -> Vec<Row> {
+        let mut rows = vec![];
+        for item in self.queue_items().filter(|i| i.kind == Kind::SafeQueued) {
             let data = &item.data;
-            if mismatches.contains(text(&data["safeTxHash"])) {
-                continue;
-            }
             let nonce = serde_json::from_value::<U256>(data["tx"]["nonce"].clone()).unwrap_or_default();
             let safe = self
                 .accounts()
@@ -128,7 +131,7 @@ impl App {
                     key: text(&data["safeTxHash"]).to_owned(),
                     label: format!("{safe}  {}  {}", item.chain, item.summary),
                     details,
-                    target: Target::Request(item.id),
+                    target: request_target(item),
                 },
             ));
         }
@@ -164,4 +167,8 @@ impl App {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows.into_iter().map(|(_, row)| row).collect()
     }
+}
+
+fn request_target(item: &crate::queue::Item) -> Target {
+    if item.waiting_for().is_some() { Target::ReadOnly } else { Target::Request(item.id) }
 }

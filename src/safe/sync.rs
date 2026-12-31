@@ -1,6 +1,6 @@
 //! Keeps the approval queue in step with the Safes' own queues: a transaction on the Transaction
 //! Service, or one rahakott holds signatures for, becomes a queue item when a keystore owner can
-//! sign it or it's ready to execute, and leaves the queue once it's executed or replaced.
+//! sign it or it's fully signed, and leaves the queue once it's executed or replaced.
 //! `safe_queue` lists every waiting transaction, signable here or not.
 
 use std::{
@@ -237,14 +237,16 @@ impl Daemon {
             }
             let signed: BTreeSet<_> = w.pending.signatures.keys().copied().collect();
             let can_sign = signed.len() < threshold as usize && local.iter().any(|o| !signed.contains(o));
-            let ready = signed.len() >= threshold as usize && w.pending.tx.nonce == nonce;
-            if !(can_sign || ready) || still_dismissed(self, hash, &signed, ready) {
+            let signed_enough = signed.len() >= threshold as usize;
+            let ready = signed_enough && w.pending.tx.nonce == nonce;
+            if !(can_sign || signed_enough) || still_dismissed(self, hash, &signed, ready) {
                 if complete && let Some((id, _)) = old {
                     retire(self, id, "no longer signable or ready to execute");
                 }
                 continue;
             }
-            if let Err(err) = offer(self, hash, w, old).await {
+            let waiting_for = (signed_enough && !ready).then_some(nonce);
+            if let Err(err) = offer(self, hash, w, old, waiting_for).await {
                 errors.push(format!("couldn't queue {hash}: {}", err.message));
             }
         }
@@ -283,7 +285,7 @@ impl Daemon {
             let queue_id = queued
                 .iter()
                 .find(|i| {
-                    w.claimed.is_none() && matches!(i.kind, Kind::SafeQueued | Kind::SafeTx)
+                    w.claimed.is_none() && i.waiting_for().is_none() && matches!(i.kind, Kind::SafeQueued | Kind::SafeTx)
                         && i.data["safeTxHash"].as_str().and_then(|h| h.parse::<B256>().ok()) == Some(hash)
                 })
                 .map(|i| i.id);
@@ -306,14 +308,7 @@ impl Daemon {
             let status = match () {
                 _ if w.claimed.is_some() => "⚠ hash mismatch — don't sign".to_owned(),
                 _ if ready => "ready to execute".to_owned(),
-                _ if signed.len() >= threshold as usize => {
-                    let last = tx.nonce.saturating_sub(U256::ONE);
-                    if last == nonce {
-                        format!("waiting for nonce {nonce}")
-                    } else {
-                        format!("waiting for nonces {nonce}–{last}")
-                    }
-                }
+                _ if signed.len() >= threshold as usize => waiting_status(nonce, tx.nonce),
                 _ => format!("needs {} more", threshold as usize - signed.len()),
             };
 
@@ -350,6 +345,11 @@ impl Daemon {
     }
 }
 
+pub(super) fn waiting_status(nonce: U256, target: U256) -> String {
+    let last = target.saturating_sub(U256::ONE);
+    if last == nonce { format!("waiting for nonce {nonce}") } else { format!("waiting for nonces {nonce}–{last}") }
+}
+
 impl Waiting {
     fn check_hash(&self, d: &Daemon, existing: Option<u64>) -> bool {
         if self.claimed.is_none() {
@@ -370,13 +370,14 @@ async fn offer(
     hash: B256,
     w: &Waiting,
     existing: Option<(u64, Box<PreparedSafeTx>)>,
+    waiting_for: Option<U256>,
 ) -> Result<(), RpcError> {
     if let Some((_, tx)) = &existing {
-        if tx.signatures.keys().eq(w.pending.signatures.keys()) && (tx.proposed || !w.proposed) {
+        if tx.waiting_for == waiting_for && tx.signatures.keys().eq(w.pending.signatures.keys()) && (tx.proposed || !w.proposed) {
             return Ok(());
         }
         // A partial local snapshot mustn't replace confirmations during a service outage.
-        if tx.proposed && !w.proposed {
+        if tx.proposed && !w.proposed && !tx.signatures.keys().eq(w.pending.signatures.keys()) {
             return Ok(());
         }
     } else if d.queue.list().iter().any(|i| {
@@ -384,7 +385,9 @@ async fn offer(
     }) {
         return Ok(());
     }
-    let prepared = multisig::from_pending(d, &w.pending, w.proposed).await?;
+    let proposed = w.proposed || existing.as_ref().is_some_and(|(_, tx)| tx.proposed);
+    let mut prepared = multisig::from_pending(d, &w.pending, proposed).await?;
+    prepared.waiting_for = waiting_for;
     let mut details = prepared.details();
     d.ens.annotate(d, prepared.chain_id, &mut details).await;
     let origin = if prepared.origin == "safe" { prepared.label.clone() } else { prepared.origin.clone() };
@@ -436,9 +439,24 @@ mod tests {
         assert_eq!(txs[1]["status"], "waiting for nonce 0");
         assert_eq!(txs[2]["status"], "waiting for nonces 0–3");
         let id = txs[0]["queueId"].as_u64().unwrap();
-        assert_eq!(d.queue.ids(Default::default()), [id]);
+        assert_eq!(d.queue.list().len(), 3);
         assert_eq!(d.queue.get(id).unwrap().0.data["safeTxHash"], txs[0]["safeTxHash"]);
         assert!(txs[1]["queueId"].is_null() && txs[2]["queueId"].is_null());
+        for tx in [&txs[1], &txs[2]] {
+            let item = d.queue.list().into_iter().find(|i| i.data["safeTxHash"] == tx["safeTxHash"]).unwrap();
+            assert!(item.summary.contains(tx["status"].as_str().unwrap()));
+            assert!(d.queue.claim(item.id, None).is_err());
+            assert!(!d.reject(item.id));
+            let old = d.queue.safe_queued().into_iter().find(|(id, _)| *id == item.id).unwrap();
+            let waiting = Waiting { pending: d.state.lock().unwrap().safe_txs[&old.1.hash].clone(),
+                proposed: false, held: true, claimed: None };
+            offer(&d, old.1.hash, &waiting, Some(old), None).await.unwrap();
+            let updated = d.queue.get(item.id).unwrap().0;
+            assert!(updated.waiting_for().is_none());
+            assert!(updated.revision > item.revision);
+            assert!(d.queue.claim(item.id, Some(item.revision)).is_err());
+            assert!(d.queue.claim(item.id, Some(updated.revision)).is_ok());
+        }
     }
 
     #[tokio::test]
@@ -504,7 +522,7 @@ mod tests {
             pending: PendingSafeTx { safe, chain_id: 10, tx, signatures: BTreeMap::new(), origin: "safe".into() },
             proposed: true, held: false, claimed: None,
         };
-        offer(&d, hash, &waiting, None).await.unwrap();
+        offer(&d, hash, &waiting, None, None).await.unwrap();
         let old = d.queue.safe_queued().pop().unwrap();
         let id = old.0;
         let (claimed, _) = d.queue.claim(id, None).unwrap();
@@ -527,7 +545,7 @@ mod tests {
             pending: PendingSafeTx { safe, chain_id: 10, tx: tx.safe_tx(), signatures: BTreeMap::new(), origin: "safe".into() },
             proposed: true, held: false, claimed: None,
         };
-        offer(&d, tx.safe_tx_hash, &waiting, None).await.unwrap();
+        offer(&d, tx.safe_tx_hash, &waiting, None, None).await.unwrap();
         let id = d.queue.ids(Default::default())[0];
         d.safe_queue("test", vec![10]).await.unwrap();
         assert_eq!(d.queue.ids(Default::default()), [id]);
