@@ -1,5 +1,4 @@
 use super::{App, Mode, Row, Tab, rows::Target};
-use crate::queue::Kind;
 use ratatui::{
     Frame,
     layout::{Constraint::*, Layout, Rect},
@@ -67,7 +66,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
     let state = if app.instance.is_some() { "● connected" } else { "○ reconnecting" };
     frame.render_widget(Paragraph::new(format!(" rahakott   {state}   {selected}")).style(accent()), header);
     let connections = app.wallet["connections"].as_array().map_or(0, Vec::len);
-    let queue = app.items.values().filter(|i| i.kind != Kind::SafeQueued).count();
+    let queue = app.queue_items().count();
     let mut titles = vec!["Accounts".to_owned(), format!("Connections {connections}"), format!("Queue {queue}")];
     if !app.safes().is_empty() {
         titles.push(format!("Safe Queue {}", app.safe_rows().len()));
@@ -86,6 +85,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
             panel(frame, body, "Details", row.map_or("No selection", |r| &r.details), &mut app.scroll);
             match app.tab {
                 Tab::Connections => "d disconnect   Esc back",
+                Tab::Queue if matches!(row.map(|r| &r.target), Some(Target::ReadOnly)) => "Read only   ↑↓ scroll   Esc back",
                 Tab::Queue => "a approve   r reject   e execute Safe   ↑↓ scroll   Esc back",
                 Tab::Safe if matches!(row.map(|r| &r.target), Some(Target::Request(_))) => {
                     "s sign   e execute   ↑↓ scroll   Esc back"
@@ -144,6 +144,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, rows: &[Row], index: usize) {
                 Tab::Connections => "Enter details   d disconnect",
                 Tab::Safe if matches!(row.map(|r| &r.target), Some(Target::ReadOnly)) => "Enter details   R refresh",
                 Tab::Safe => "Enter details   s sign   e execute   R refresh",
+                Tab::Queue if matches!(row.map(|r| &r.target), Some(Target::ReadOnly)) => "Enter details   Read only",
                 Tab::Queue => "Enter details   a approve   r reject   e execute Safe",
             }
         }

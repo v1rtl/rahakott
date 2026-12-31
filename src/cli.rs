@@ -649,7 +649,10 @@ fn pick(items: &[Item], prompt: &str) -> Result<Option<u64>> {
     }
     // dialoguer puts two columns of marker before each item.
     let labels: Vec<String> = items.iter()
-        .map(|i| fit(&format!("#{} {} {} — {}", i.id, chain_label(i), origin_label(&i.origin), i.summary), 2))
+        .map(|i| {
+            let status = if i.waiting_for().is_some() { "read only · " } else { "" };
+            fit(&format!("#{} {status}{} {} — {}", i.id, chain_label(i), origin_label(&i.origin), i.summary), 2)
+        })
         .collect();
     let pick = dialoguer::Select::new().with_prompt(prompt).items(&labels).default(0).interact_opt()?;
     Ok(pick.map(|i| items[i].id))
@@ -663,6 +666,10 @@ async fn browse(c: &mut Client, mut items: Vec<Item>, filter: QueueFilter) -> Re
         let outcome = async {
             let overrides = FeeOverrides::default();
             let item = get(c, id, filter).await?;
+            if item.waiting_for().is_some() {
+                print_item(&item);
+                return Ok(());
+            }
             let preview = show(c, &item, &overrides, None).await?;
             println!();
             let action = dialoguer::Select::new()

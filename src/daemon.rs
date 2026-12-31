@@ -752,6 +752,9 @@ impl Daemon {
 
     pub fn reject(&self, id: u64) -> bool {
         let queued = self.queue.get(id);
+        if queued.as_ref().is_some_and(|(item, _)| item.waiting_for().is_some()) {
+            return false;
+        }
         if !self.queue.resolve(id, Err(RpcError::rejected("User rejected the request")), "rejected") {
             return false;
         }
@@ -766,6 +769,7 @@ impl Daemon {
     pub async fn approve(self: &Arc<Self>, params: ApproveParams) -> Result<Value, ControlError> {
         let (mut item, payload) = if params.dry_run {
             let pair = self.queue.get(params.id).ok_or_else(|| ControlError::not_queued(params.id))?;
+            pair.0.ensure_actionable()?;
             if params.revision.is_some_and(|r| r != pair.0.revision) {
                 return Err(ControlError::new(format!("request #{} changed; review it again", params.id)));
             }

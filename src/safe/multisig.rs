@@ -63,6 +63,8 @@ pub struct PreparedSafeTx {
     pub signatures: BTreeMap<Address, Bytes>,
     /// Whether the Transaction Service has it.
     pub proposed: bool,
+    /// Earlier Safe nonces must execute before this fully signed proposal.
+    pub waiting_for: Option<U256>,
     pub simulation: Option<String>,
     pub view: SafeExec,
     /// The dapp that sent it, or `safe` for one from the Safe's queue.
@@ -280,6 +282,7 @@ async fn finish(
         deployed,
         signatures,
         proposed,
+        waiting_for: None,
         simulation,
         view,
         origin: origin.to_owned(),
@@ -330,12 +333,18 @@ impl PreparedSafeTx {
     pub fn summary(&self) -> String {
         let mut summary = if self.simulation.is_some() { "⚠ reverts · ".to_owned() } else { String::new() };
         summary.push_str(&format!("nonce {} · {}/{} signed · ", self.tx.nonce, self.signed(), self.threshold));
+        if let Some(nonce) = self.waiting_for {
+            summary.push_str(&format!("{} · ", super::sync::waiting_status(nonce, self.tx.nonce)));
+        }
         summary.push_str(&self.view.summary(&self.symbol));
         summary
     }
 
     pub fn details(&self) -> Vec<(String, String)> {
         let mut rows = vec![("chain".to_owned(), format!("{} ({})", self.chain_name, self.chain_id))];
+        if let Some(nonce) = self.waiting_for {
+            rows.push(("read only".into(), super::sync::waiting_status(nonce, self.tx.nonce)));
+        }
         if !self.deployed {
             rows.push(("⚠ not deployed".into(), "executing it deploys the Safe on this chain first".into()));
         }
@@ -354,6 +363,7 @@ impl PreparedSafeTx {
         json!({
             "safe": self.safe,
             "safeTxHash": self.hash,
+            "waitingFor": self.waiting_for.map(|n| n.to_string()),
             "tx": self.tx,
             "owners": self.owners,
             "threshold": self.threshold,

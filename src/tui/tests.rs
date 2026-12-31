@@ -465,12 +465,18 @@ fn safe_visibility_and_dapp_requests_follow_wallet_updates() {
     ));
     let screen = render(&mut app, 110);
     assert!(screen.contains("Safe Queue 1"));
+    assert!(screen.contains("Queue 2"));
     assert!(screen.contains("2 of 3"));
+    app.tab = Tab::Queue;
+    assert!(matches!(app.rows()[1].target, Target::Request(2)));
+    app.items.get_mut(&2).unwrap().data["waitingFor"] = json!("1");
+    assert!(matches!(app.rows()[1].target, Target::ReadOnly));
     app.tab = Tab::Safe;
     assert_eq!(app.rows()[0].key, "hash-2");
+    assert!(matches!(app.rows()[0].target, Target::ReadOnly));
     app.update(Update::Wallet(json!({"accounts":[]})));
     assert!(app.tab == Tab::Queue);
-    assert_eq!(app.rows().len(), 1);
+    assert_eq!(app.rows().len(), 2);
     assert_eq!(app.rows()[0].key, "1");
 }
 

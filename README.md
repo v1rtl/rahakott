@@ -39,7 +39,9 @@ Use Tab / Shift-Tab or number keys to switch tabs, `j` / `k` to move, `/` to sea
 | 3 · Queue | Enter opens details, `a` previews approval, `r` rejects. Confirm with `y` or cancel with Esc. |
 | 4 · Safe Queue | Appears when a Safe is loaded. `R` refreshes proposals, `s` signs, `e` reviews signing and execution. |
 
-Incoming dapp requests, including those from Safes, appear in Queue. Safe Queue lists synced
+Queue and `rahakott queue list` show incoming dapp requests and synced Safe proposals
+you can sign or execute. Fully signed proposals waiting for earlier nonces also appear
+as read-only entries until their turn. Safe Queue lists all synced
 proposals. Opening it fetches proposals even without `SAFE_API_KEY`. Proposals without a local
 queue entry are read-only.
 
